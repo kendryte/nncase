@@ -46,7 +46,8 @@ jobs:
         shell: bash
         run: |
           pip install conan==2.6.0
-          conan remote add sunnycase https://conan.sunnycase.moe --index 0
+          conan remote add conancenter https://center2.conan.io --force
+          conan export conan/recipes/nethost
 
       - name: Configure
         shell: bash
