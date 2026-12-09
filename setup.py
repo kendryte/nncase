@@ -234,7 +234,8 @@ class BuildCMakeExt(build_ext):
 
         self.announce("Building binaries", level=3)
 
-        self.spawn(["conan", "remote", "add", "sunnycase", "https://conan.sunnycase.moe", "--index", "0", "--force"])
+        self.spawn(["conan", "remote", "add", "conancenter", "https://center2.conan.io", "--force"])
+        self.spawn(["conan", "export", os.path.join(ext.sourcedir, "conan", "recipes", "nethost")])
         self.spawn(["conan", "install", ext.sourcedir, "--build=missing", "-s",
             "build_type=" + build_type, f"-pr:a={host_toolchain_path}",
             "-o", "&:runtime=False", "-o", "&:python=True", "-o", "&:tests=False", "-o", f"&:python_root={os.path.dirname(sys.executable)}",

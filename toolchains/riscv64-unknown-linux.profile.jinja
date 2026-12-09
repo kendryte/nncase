@@ -1,6 +1,8 @@
 [conf]
 tools.cmake.cmaketoolchain:user_toolchain+={{ os.path.join(profile_dir, "riscv64-unknown-linux.toolchain.cmake") }}
 tools.cmake.cmaketoolchain:generator=Ninja
+# onnxruntime 1.18.1 MLAS has no riscv64 target: use its scalar sgemm packing to match the scalar kernels
+onnxruntime/*:tools.build:defines=["MLAS_TARGET_WASM_SCALAR"]
 
 [settings]
 os=Linux

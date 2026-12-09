@@ -39,6 +39,8 @@ test-command = [
 
 [tool.cibuildwheel.environment]
 PYTHONPATH = "{project}/tests:$PYTHONPATH"
+# numpy >= 2.3 has no manylinux2014 wheels; never build it from source in the test env
+PIP_ONLY_BINARY = "numpy"
 
 [tool.cibuildwheel.windows]
 archs = ["AMD64"]
