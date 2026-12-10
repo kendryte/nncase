@@ -6,6 +6,10 @@ concurrency:
   group: compiler-python-release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/heads/release/') }}
 
+env:
+  # Mirrored sources and packages; every use falls back to the original source when unavailable
+  NNCASE_CI_RESOURCES: https://download.kendryte.com/developer/nncase-ci-resources/resources
+
 jobs:
   build-compiler:
     name: build-${{matrix.config.name}}
@@ -34,7 +38,16 @@ jobs:
             ${{ runner.os }}-nuget-
 
       - name: Build
+        shell: bash
         run: |
+          if curl -sfL --max-time 30 "$NNCASE_CI_RESOURCES/nuget/magicallibs/index.json" -o /dev/null \
+            && curl -sfL --max-time 30 "$NNCASE_CI_RESOURCES/nuget/xunit/index.json" -o /dev/null; then
+            sed -i.bak -e "s#https://www.myget.org/F/magicallibs/api/v3/index.json#$NNCASE_CI_RESOURCES/nuget/magicallibs/index.json#g" \
+              -e "s#https://www.myget.org/F/xunit/api/v3/index.json#$NNCASE_CI_RESOURCES/nuget/xunit/index.json#g" NuGet.Config
+            rm NuGet.Config.bak
+          else
+            echo "::warning::nncase CI resources unreachable, restoring from myget"
+          fi
           dotnet restore -r ${{matrix.config.rid}}
           dotnet publish src/Nncase.Compiler -c ${{matrix.config.buildType}} --no-restore --sc false -r ${{matrix.config.rid}}
 

@@ -9,6 +9,8 @@ concurrency:
 env:
   NUGET_CERT_REVOCATION_MODE: offline
   NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+  # Mirrored sources and packages; every use falls back to the original source when unavailable
+  NNCASE_CI_RESOURCES: https://download.kendryte.com/developer/nncase-ci-resources/resources
 
 jobs:
   build-native:
@@ -52,7 +54,9 @@ jobs:
       - name: Configure
         shell: bash
         run: |
-          conan install . --build=missing -s build_type=${{matrix.config.buildType}} -pr:a=toolchains/${{matrix.config.name}}.profile.jinja -o "&:runtime=False" -o "&:python=True" -o "&:tests=False" 
+          CONAN_ARGS=(. --build=missing -s build_type=${{matrix.config.buildType}} -pr:a=toolchains/${{matrix.config.name}}.profile.jinja -o "&:runtime=False" -o "&:python=True" -o "&:tests=False")
+          python tools/ci/fetch_conan_sources.py "$NNCASE_CI_RESOURCES" "${CONAN_ARGS[@]}"
+          conan install "${CONAN_ARGS[@]}"
           cmake --preset conan-release
           
       - name: Build & Install
@@ -101,7 +105,16 @@ jobs:
           path: ${{github.workspace}}/install
 
       - name: Build
+        shell: bash
         run: |
+          if curl -sfL --max-time 30 "$NNCASE_CI_RESOURCES/nuget/magicallibs/index.json" -o /dev/null \
+            && curl -sfL --max-time 30 "$NNCASE_CI_RESOURCES/nuget/xunit/index.json" -o /dev/null; then
+            sed -i.bak -e "s#https://www.myget.org/F/magicallibs/api/v3/index.json#$NNCASE_CI_RESOURCES/nuget/magicallibs/index.json#g" \
+              -e "s#https://www.myget.org/F/xunit/api/v3/index.json#$NNCASE_CI_RESOURCES/nuget/xunit/index.json#g" NuGet.Config
+            rm NuGet.Config.bak
+          else
+            echo "::warning::nncase CI resources unreachable, restoring from myget"
+          fi
           dotnet restore -r ${{matrix.config.rid}}
           dotnet build -c ${{matrix.config.buildType}} --no-restore
           dotnet publish src/Nncase.Compiler -c ${{matrix.config.buildType}} --no-restore --sc false -r ${{matrix.config.rid}}

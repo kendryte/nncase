@@ -11,6 +11,10 @@ concurrency:
   group: runtime-build-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/heads/release/') }}
 
+env:
+  # Mirrored sources and prebuilt packages; every use falls back to the original source when unavailable
+  NNCASE_CI_RESOURCES: https://download.kendryte.com/developer/nncase-ci-resources/resources
+
 jobs:
   build-native-runtime:
     name: build-runtime-${{matrix.config.name}}
@@ -18,8 +22,8 @@ jobs:
     strategy:
       matrix:
         config:
-          - { name: aarch64-macos, os: macos-15, buildType: Release }
-          - { name: x86_64-linux, os: ubuntu-24.04, buildType: Release }
+          - { name: aarch64-macos, os: macos-15, buildType: Release, prebuilt_sha256: 923599d8bddf6f6b4389cbfb53a344474e0880d5d025d8d978d96c2408107961 }
+          - { name: x86_64-linux, os: ubuntu-24.04, buildType: Release, prebuilt_sha256: 2e2f22f78c89de9c2d3aca0ccdb74b50329ef563c2a2a92e02af74805e30eae8 }
           # - { name: x86_64-windows, os: windows-latest, arch: x64, buildType: Release }
 
     steps:
@@ -49,11 +53,20 @@ jobs:
           pip install cmake==3.30.3
           conan remote add conancenter https://center2.conan.io --force
           conan export conan/recipes/ortki
+          if curl -sfL --retry 3 --max-time 600 "$NNCASE_CI_RESOURCES/conan-prebuilt/conan-prebuilt-${{matrix.config.name}}.tgz" -o "$RUNNER_TEMP/conan-prebuilt.tgz" \
+            && (cd "$RUNNER_TEMP" && echo "${{matrix.config.prebuilt_sha256}}  conan-prebuilt.tgz" | shasum -a 256 -c -) \
+            && conan cache restore "$RUNNER_TEMP/conan-prebuilt.tgz"; then
+            echo "Restored prebuilt Conan packages"
+          else
+            echo "::warning::Prebuilt Conan packages unavailable, building them from source"
+          fi
 
       - name: Configure
         shell: bash
         run: |
-          conan install . --build=missing -s build_type=${{matrix.config.buildType}} -pr:a=toolchains/${{matrix.config.name}}.profile.jinja -o "&:runtime=True" -o "&:python=True" -o "&:tests=True" 
+          CONAN_ARGS=(. --build=missing -s build_type=${{matrix.config.buildType}} -pr:a=toolchains/${{matrix.config.name}}.profile.jinja -o "&:runtime=True" -o "&:python=True" -o "&:tests=True")
+          python tools/ci/fetch_conan_sources.py "$NNCASE_CI_RESOURCES" "${CONAN_ARGS[@]}"
+          conan install "${CONAN_ARGS[@]}"
           cmake --preset conan-runtime-release
 
       - name: Build & Install
@@ -92,7 +105,7 @@ jobs:
     strategy:
       matrix:
         config:
-          - { name: riscv64-unknown-linux, toolchain: riscv64-unknown-linux, toolchain_env: RISCV_ROOT_PATH, toolchain_file: Xuantie-900-gcc-linux-6.6.0-glibc-x86_64-V3.0.2, qemu: qemu-riscv64, loader_args: '-cpu;rv64,v=true,zfh=true,zvfh=true,vlen=128,elen=64,vext_spec=v1.0;-L', cmakeArgs: '', buildType: Release }
+          - { name: riscv64-unknown-linux, toolchain: riscv64-unknown-linux, toolchain_env: RISCV_ROOT_PATH, toolchain_file: Xuantie-900-gcc-linux-6.6.0-glibc-x86_64-V3.0.2, qemu: qemu-riscv64, loader_args: '-cpu;rv64,v=true,zfh=true,zvfh=true,vlen=128,elen=64,vext_spec=v1.0;-L', cmakeArgs: '', buildType: Release, prebuilt_sha256: 90f3d0fccbce061bc4adb67ac78cc13af602c2e0ede1f0944a8b4dffe8884dc5 }
 
     steps:
       - uses: actions/checkout@v3
@@ -113,8 +126,12 @@ jobs:
           sudo cp -r $GITHUB_WORKSPACE/${{matrix.config.toolchain_file}}/sysroot/lib/* /lib/
           sudo cp -r $GITHUB_WORKSPACE/${{matrix.config.toolchain_file}}/sysroot/lib64/lp64d/* /lib/
 
-          wget "https://snapshot.debian.org/archive/debian/20260905T205002Z/pool/main/q/qemu/qemu-user_10.0.13%2Bds-0%2Bdeb13u1_amd64.deb" -O qemu.deb
-          echo "ca6ede739327a20ae5a3498230c8a3a9a072c586e131bc6bcc1201eb1725e336  qemu.deb" | sha256sum -c -
+          QEMU_DEB=qemu-user_10.0.13%2Bds-0%2Bdeb13u1_amd64.deb
+          for url in "$NNCASE_CI_RESOURCES/tools/$QEMU_DEB" "https://snapshot.debian.org/archive/debian/20260905T205002Z/pool/main/q/qemu/$QEMU_DEB"; do
+            wget -q "$url" -O qemu.deb && echo "ca6ede739327a20ae5a3498230c8a3a9a072c586e131bc6bcc1201eb1725e336  qemu.deb" | sha256sum -c - && break
+            rm -f qemu.deb
+          done
+          test -f qemu.deb
           dpkg-deb -x qemu.deb qemu
           sudo cp qemu/usr/bin/${{matrix.config.qemu}} /usr/local/bin/
           echo "TESTS_EXECUTABLE_LOADER=${{matrix.config.qemu}}" >> $GITHUB_ENV
@@ -126,10 +143,19 @@ jobs:
           pip install cmake==3.30.3
           conan remote add conancenter https://center2.conan.io --force
           conan export conan/recipes/ortki
+          if curl -sfL --retry 3 --max-time 600 "$NNCASE_CI_RESOURCES/conan-prebuilt/conan-prebuilt-${{matrix.config.name}}.tgz" -o "$RUNNER_TEMP/conan-prebuilt.tgz" \
+            && (cd "$RUNNER_TEMP" && echo "${{matrix.config.prebuilt_sha256}}  conan-prebuilt.tgz" | shasum -a 256 -c -) \
+            && conan cache restore "$RUNNER_TEMP/conan-prebuilt.tgz"; then
+            echo "Restored prebuilt Conan packages"
+          else
+            echo "::warning::Prebuilt Conan packages unavailable, building them from source"
+          fi
 
       - name: Configure
         run: |
-          conan install . --build=missing -s build_type=${{matrix.config.buildType}} -pr:h=toolchains/${{matrix.config.name}}.profile.jinja -pr:b=toolchains/x86_64-linux.profile.jinja -o "&:runtime=True" -o "&:python=True" -o "&:tests=True" 
+          CONAN_ARGS=(. --build=missing -s build_type=${{matrix.config.buildType}} -pr:h=toolchains/${{matrix.config.name}}.profile.jinja -pr:b=toolchains/x86_64-linux.profile.jinja -o "&:runtime=True" -o "&:python=True" -o "&:tests=True")
+          python tools/ci/fetch_conan_sources.py "$NNCASE_CI_RESOURCES" "${CONAN_ARGS[@]}"
+          conan install "${CONAN_ARGS[@]}"
           cmake --preset conan-runtime-release
 
       - name: Build & Install
