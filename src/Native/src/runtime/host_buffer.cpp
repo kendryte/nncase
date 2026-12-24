@@ -85,9 +85,8 @@ result<void> host_buffer_node::sync(sync_op_t op, bool force) noexcept {
     } else {
         auto status = host_sync_status_;
         if (op == sync_write_back) {
-            CHECK_WITH_ERR(status == host_sync_status_t::valid ||
-                               status == host_sync_status_t::need_write_back,
-                           std::errc::operation_not_permitted);
+            // need_invalidate: the device wrote the memory after the last CPU
+            // write, so there is nothing to write back.
             if (status == host_sync_status_t::need_write_back)
                 do_sync = true;
         } else {

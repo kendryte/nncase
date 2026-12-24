@@ -28,6 +28,7 @@ public sealed record VArgsPattern(PatternGenerator FieldsGenerator, string? Name
         : this(x => fields, name)
     {
         Fields = fields;
+        FieldsDependOnCountOnly = true;
     }
 
     /// <summary>
@@ -39,9 +40,17 @@ public sealed record VArgsPattern(PatternGenerator FieldsGenerator, string? Name
         : this(x => fields.Select(f => (Pattern)f).ToArray(), name)
     {
         Fields = fields.Select(f => (Pattern)f).ToArray();
+        FieldsDependOnCountOnly = true;
     }
 
     public IReadOnlyList<Pattern> Fields { get; private set; } = Array.Empty<Pattern>();
+
+    /// <summary>
+    /// Gets a value indicating whether the generated field patterns depend only on the number of expressions, not
+    /// on the expressions themselves; the e-graph matcher then prunes field combinations depth first instead of
+    /// enumerating their whole Cartesian product.
+    /// </summary>
+    public bool FieldsDependOnCountOnly { get; init; }
 
     public int Count => Fields.Count;
 
@@ -101,7 +110,7 @@ public partial class Utility
             }
 
             return patterns;
-        });
+        }) with { FieldsDependOnCountOnly = true };
 
     /// <summary>
     /// <see cref="IsVArgsRepeat(string?, Func{Pattern})"/>.

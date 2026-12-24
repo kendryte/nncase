@@ -23,7 +23,7 @@ public static class EvaluatorUtil
         }
 
         // note the pads will be int or long, need cast to long
-        return OrtKI.Transpose(pads.Cast(OrtDataType.Int64), new long[] { 1, 0 }).ToArray<long>();
+        return OrtKI.Transpose(pads.Cast(OrtDataType.Int64), new long[] { 1, 0 }).ReadArray<long>();
     }
 
     public static Dictionary<Expr, IValue> GetMemo(Expr input, Dictionary<Var, IValue> varValues)

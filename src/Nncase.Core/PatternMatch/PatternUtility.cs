@@ -106,7 +106,7 @@ public static partial class Utility
             }
 
             return patterns;
-        }));
+        }) with { FieldsDependOnCountOnly = true });
 
     /// <summary>
     /// Call pattern with spec multi input pattern.

@@ -14,6 +14,7 @@
  */
 #include "opt_common.h"
 #include "opt_ops.h"
+#include "../reference/ref_ops.h"
 #include <cstring>
 #include <nncase/kernels/kernel_utils.h>
 #include <nncase/runtime/runtime_op_utility.h>
@@ -50,8 +51,8 @@ void _slice_contiguous_dim_copy(const axes_t &begins,
 
 // optimized for n c h 1
 size_t inline squeeze_dims(const gsl::span<const size_t> &in_shape) {
-    return in_shape[in_shape.size() - 1] == 1 ? in_shape.size() - 1 - 1
-                                              : in_shape.size() - 1;
+    const auto last = in_shape.size() - 1;
+    return last > 0 && in_shape[last] == 1 ? last - 1 : last;
 }
 
 template <class T>
@@ -123,7 +124,10 @@ template <class Callable>
 result<void> _slice_impl(gsl::span<const size_t> in_shape, const axes_t &begins,
                          const axes_t &ends, const axes_t &strides,
                          Callable &&line_copy) noexcept {
-    auto dims = squeeze_dims(in_shape);
+    // The leaf still copies/iterates the original last dimension, so the
+    // outer traversal must retain every preceding dimension, including when
+    // the last dimension is a singleton.
+    auto dims = in_shape.size() - 1;
     dims_t in_index(in_shape.size());
     dims_t out_index(in_shape.size());
     if (dims == 0) {
@@ -141,6 +145,10 @@ result<void> _slice_impl(gsl::span<const size_t> in_shape, const axes_t &begins,
                            out_index, std::true_type{});
     } else if (dims == 3) {
         _slice_dim_copy<3>(begins, ends, strides,
+                           std::forward<Callable &&>(line_copy), in_index,
+                           out_index, std::true_type{});
+    } else if (dims == 4) {
+        _slice_dim_copy<4>(begins, ends, strides,
                            std::forward<Callable &&>(line_copy), in_index,
                            out_index, std::true_type{});
     } else {
@@ -220,6 +228,23 @@ result<void> nncase::kernels::stackvm::optimized::slice(
     const axes_t &ends, const axes_t &strides,
     NNCASE_UNUSED kernel_context &context) noexcept {
     auto dims = begins.size();
+    if (dims == 0) {
+        std::memcpy(output, input, get_bytes(type));
+        return ok();
+    }
+    // Empty slices must not enter a leaf that unconditionally copies a line.
+    for (size_t i = 0; i < dims; ++i) {
+        if (strides[i] > 0 && ends[i] <= begins[i]) {
+            return ok();
+        }
+    }
+    // The specialized loops support ranks up to five and contiguous elements
+    // within the last dimension. Keep other valid layouts on the reference
+    // path rather than silently skipping work or copying strided elements.
+    if (dims > 5 || in_strides.back() != 1 || out_strides.back() != 1) {
+        return reference::slice(type, input, output, in_shape, in_strides,
+                                out_strides, begins, ends, strides, context);
+    }
     dims_t out_shape(dims);
     for (size_t i = 0; i < dims; ++i) {
         out_shape[i] = static_cast<size_t>(ends[i]) - begins[i];

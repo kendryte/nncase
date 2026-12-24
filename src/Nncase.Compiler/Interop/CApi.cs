@@ -99,6 +99,7 @@ public unsafe struct CApiMT
     public delegate* unmanaged<CStreamMT*, IntPtr, IntPtr> StreamCreatePtr;
     public delegate* unmanaged<byte*, nuint, IntPtr> TargetCreatePtr;
     public delegate* unmanaged<byte*, nuint, byte> TargetExistsPtr;
+    public delegate* unmanaged<byte*, nuint, nuint> GetLastErrorPtr;
 }
 
 /// <summary>
@@ -106,6 +107,14 @@ public unsafe struct CApiMT
 /// </summary>
 public static unsafe class CApi
 {
+    // Exceptions must not cross [UnmanagedCallersOnly] boundaries (the runtime aborts the host process),
+    // so fallible entries store a formatted diagnostic here and native code raises it via GetLastError.
+    private static readonly byte[] _outOfMemoryError = Encoding.UTF8.GetBytes(CompileDiagnostic.OutOfMemoryFallback);
+    private static readonly byte[] _formattingError = Encoding.UTF8.GetBytes(CompileDiagnostic.FormattingFallback);
+
+    [ThreadStatic]
+    private static byte[]? _lastError;
+
     [UnmanagedCallersOnly]
     public static void Initialize(CApiMT* mt)
     {
@@ -171,6 +180,7 @@ public static unsafe class CApi
         mt->StreamCreatePtr = &StreamCreate;
         mt->TargetCreatePtr = &TargetCreate;
         mt->TargetExistsPtr = &TargetExists;
+        mt->GetLastErrorPtr = &GetLastError;
     }
 
     [UnmanagedCallersOnly]
@@ -211,6 +221,9 @@ public static unsafe class CApi
 
     [UnmanagedCallersOnly]
     private static IntPtr CalibrationDatasetProviderCreate(IntPtr datasetHandle, nuint samplesCount, IntPtr fnParamsHandle)
+        => Guard(null, () => CalibrationDatasetProviderCreateImpl(datasetHandle, samplesCount, fnParamsHandle));
+
+    private static IntPtr CalibrationDatasetProviderCreateImpl(IntPtr datasetHandle, nuint samplesCount, IntPtr fnParamsHandle)
     {
         var dataset = Get<RTValue[]>(datasetHandle);
         var fnParams = Get<Var[]>(fnParamsHandle);
@@ -387,9 +400,12 @@ public static unsafe class CApi
     [UnmanagedCallersOnly]
     private static IntPtr CompileSessionCreate(IntPtr targetHandle, IntPtr compileOptionsHandle)
     {
-        var target = Get<ITarget>(targetHandle);
-        var compileOptions = Get<CompileOptions>(compileOptionsHandle);
-        return GCHandle.ToIntPtr(GCHandle.Alloc(CompileSession.Create(target, compileOptions)));
+        return Guard(null, () =>
+        {
+            var target = Get<ITarget>(targetHandle);
+            var compileOptions = Get<CompileOptions>(compileOptionsHandle);
+            return GCHandle.ToIntPtr(GCHandle.Alloc(CompileSession.Create(target, compileOptions)));
+        });
     }
 
     [UnmanagedCallersOnly]
@@ -402,53 +418,79 @@ public static unsafe class CApi
     [UnmanagedCallersOnly]
     private static void CompilerInitialize()
     {
-        var host = Host.CreateDefaultBuilder()
-            .ConfigureCompiler()
-            .Build();
-        CompilerServices.Configure(host.Services);
+        Guard(null, () =>
+        {
+            var host = Host.CreateDefaultBuilder()
+                .ConfigureCompiler()
+                .Build();
+            CompilerServices.Configure(host.Services);
+        });
     }
 
     [UnmanagedCallersOnly]
     private static IntPtr CompilerImportTFLiteModule(IntPtr compilerHandle, IntPtr streamHandle)
     {
-        var compiler = Get<Compiler>(compilerHandle);
-        var stream = Get<CStream>(streamHandle);
-        var module = compiler.ImportTFLiteModuleAsync(stream).Result;
-        return GCHandle.ToIntPtr(GCHandle.Alloc(module));
+        return Guard(null, () =>
+        {
+            var compiler = Get<Compiler>(compilerHandle);
+            return Guard(compiler.Session, () =>
+            {
+                var stream = Get<CStream>(streamHandle);
+                var module = compiler.ImportTFLiteModuleAsync(stream).Result;
+                return GCHandle.ToIntPtr(GCHandle.Alloc(module));
+            });
+        });
     }
 
     [UnmanagedCallersOnly]
     private static IntPtr CompilerImportOnnxModule(IntPtr compilerHandle, IntPtr streamHandle)
     {
-        var compiler = Get<Compiler>(compilerHandle);
-        var stream = Get<CStream>(streamHandle);
-        var module = compiler.ImportOnnxModuleAsync(stream).Result;
-        return GCHandle.ToIntPtr(GCHandle.Alloc(module));
+        return Guard(null, () =>
+        {
+            var compiler = Get<Compiler>(compilerHandle);
+            return Guard(compiler.Session, () =>
+            {
+                var stream = Get<CStream>(streamHandle);
+                var module = compiler.ImportOnnxModuleAsync(stream).Result;
+                return GCHandle.ToIntPtr(GCHandle.Alloc(module));
+            });
+        });
     }
 
     [UnmanagedCallersOnly]
     private static IntPtr CompilerImportNcnnModule(IntPtr compilerHandle, IntPtr ncnnParamHandle, IntPtr ncnnBinHandle)
     {
-        var compiler = Get<Compiler>(compilerHandle);
-        var ncnnParam = Get<CStream>(ncnnParamHandle);
-        var ncnnBin = Get<CStream>(ncnnBinHandle);
-        var module = compiler.ImportNcnnModuleAsync(ncnnParam, ncnnBin).Result;
-        return GCHandle.ToIntPtr(GCHandle.Alloc(module));
+        return Guard(null, () =>
+        {
+            var compiler = Get<Compiler>(compilerHandle);
+            return Guard(compiler.Session, () =>
+            {
+                var ncnnParam = Get<CStream>(ncnnParamHandle);
+                var ncnnBin = Get<CStream>(ncnnBinHandle);
+                var module = compiler.ImportNcnnModuleAsync(ncnnParam, ncnnBin).Result;
+                return GCHandle.ToIntPtr(GCHandle.Alloc(module));
+            });
+        });
     }
 
     [UnmanagedCallersOnly]
     private static void CompilerCompile(IntPtr compilerHandle)
     {
-        var compiler = Get<Compiler>(compilerHandle);
-        compiler.CompileAsync().Wait();
+        Guard(null, () =>
+        {
+            var compiler = Get<Compiler>(compilerHandle);
+            Guard(compiler.Session, () => compiler.CompileAsync().Wait());
+        });
     }
 
     [UnmanagedCallersOnly]
     private static void CompilerGencode(IntPtr compilerHandle, IntPtr streamHandle)
     {
-        var compiler = Get<Compiler>(compilerHandle);
-        var stream = Get<CStream>(streamHandle);
-        compiler.Gencode(stream);
+        Guard(null, () =>
+        {
+            var compiler = Get<Compiler>(compilerHandle);
+            Guard(compiler.Session, () => compiler.Gencode(Get<CStream>(streamHandle)));
+        });
     }
 
     [UnmanagedCallersOnly]
@@ -459,6 +501,9 @@ public static unsafe class CApi
 
     [UnmanagedCallersOnly]
     private static IntPtr ExprEvaluate(IntPtr exprHandle, IntPtr fnParamsHandle, IntPtr inputsHandle)
+        => Guard(null, () => ExprEvaluateImpl(exprHandle, fnParamsHandle, inputsHandle));
+
+    private static IntPtr ExprEvaluateImpl(IntPtr exprHandle, IntPtr fnParamsHandle, IntPtr inputsHandle)
     {
         var expr = Get<Expr>(exprHandle);
         var fnParams = Get<Var[]>(fnParamsHandle);
@@ -764,8 +809,79 @@ public static unsafe class CApi
     [UnmanagedCallersOnly]
     private static IntPtr TargetCreate(byte* targetNamePtr, nuint targetNameLength)
     {
-        var targetName = ToString(targetNamePtr, targetNameLength);
-        return GCHandle.ToIntPtr(GCHandle.Alloc(CompilerServices.GetTarget(targetName)));
+        return Guard(null, () =>
+        {
+            var targetName = ToString(targetNamePtr, targetNameLength);
+            return GCHandle.ToIntPtr(GCHandle.Alloc(CompilerServices.GetTarget(targetName)));
+        });
+    }
+
+    [UnmanagedCallersOnly]
+    private static nuint GetLastError(byte* buffer, nuint size)
+    {
+        var error = _lastError;
+        if (error is null)
+        {
+            return 0;
+        }
+
+        if (buffer != null && size >= (nuint)error.Length)
+        {
+            error.CopyTo(new Span<byte>(buffer, error.Length));
+            _lastError = null;
+        }
+
+        return (nuint)error.Length;
+    }
+
+    private static IntPtr Guard(CompileSession? session, Func<IntPtr> body)
+    {
+        _lastError = null;
+        try
+        {
+            return body();
+        }
+        catch (Exception ex)
+        {
+            SetLastError(ex, session);
+            return IntPtr.Zero;
+        }
+    }
+
+    private static void Guard(CompileSession? session, Action body)
+    {
+        _lastError = null;
+        try
+        {
+            body();
+        }
+        catch (Exception ex)
+        {
+            SetLastError(ex, session);
+        }
+    }
+
+    private static void SetLastError(Exception exception, CompileSession? session)
+    {
+        string text;
+        try
+        {
+            text = CompileDiagnostic.Format(exception, session);
+        }
+        catch
+        {
+            _lastError = CompileDiagnostic.Unwrap(exception) is OutOfMemoryException ? _outOfMemoryError : _formattingError;
+            return;
+        }
+
+        try
+        {
+            _lastError = Encoding.UTF8.GetBytes(text);
+        }
+        catch (OutOfMemoryException)
+        {
+            _lastError = CompileDiagnostic.Unwrap(exception) is OutOfMemoryException ? _outOfMemoryError : _formattingError;
+        }
     }
 
     [UnmanagedCallersOnly]

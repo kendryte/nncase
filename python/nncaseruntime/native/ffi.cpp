@@ -82,7 +82,7 @@ PYBIND11_MODULE(_nncaseruntime, m) {
         .def(py::init())
         .def("load_model",
              [](interpreter &interp, gsl::span<const gsl::byte> buffer) {
-                 interp.load_model(buffer, true).unwrap_or_throw();
+                 nncase::runtime::diagnostic_unwrap_or_throw(interp.load_model(buffer, true));
              })
         .def_property_readonly("inputs_size", &interpreter::inputs_size)
         .def_property_readonly("outputs_size", &interpreter::outputs_size)
@@ -90,24 +90,24 @@ PYBIND11_MODULE(_nncaseruntime, m) {
         .def("get_output_desc", &interpreter::output_desc)
         .def("get_input_tensor",
              [](interpreter &interp, size_t index) {
-                 return interp.input_tensor(index).unwrap_or_throw();
+                 return nncase::runtime::diagnostic_unwrap_or_throw(interp.input_tensor(index));
              })
         .def("set_input_tensor",
              [](interpreter &interp, size_t index, runtime_tensor tensor) {
-                 return interp.input_tensor(index, tensor).unwrap_or_throw();
+                 return nncase::runtime::diagnostic_unwrap_or_throw(interp.input_tensor(index, tensor));
              })
         .def("get_output_tensor",
              [](interpreter &interp, size_t index) {
-                 return interp.output_tensor(index).unwrap_or_throw();
+                 return nncase::runtime::diagnostic_unwrap_or_throw(interp.output_tensor(index));
              })
         .def("set_output_tensor",
              [](interpreter &interp, size_t index, runtime_tensor tensor) {
-                 return interp.output_tensor(index, tensor).unwrap_or_throw();
+                 return nncase::runtime::diagnostic_unwrap_or_throw(interp.output_tensor(index, tensor));
              })
         .def("set_profiling",
              [](interpreter &interp, uint8_t enabled) {
                  interp.set_profiling(enabled);
              })
         .def("run",
-             [](interpreter &interp) { interp.run().unwrap_or_throw(); });
+             [](interpreter &interp) { nncase::runtime::diagnostic_unwrap_or_throw(interp.run()); });
 }

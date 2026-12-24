@@ -15,6 +15,7 @@
 #include "kernel_template.h"
 #include "ref_ops.h"
 #include <iostream>
+#include <type_traits>
 #include <nncase/kernels/kernel_utils.h>
 #include <nncase/runtime/runtime_op_utility.h>
 
@@ -24,6 +25,26 @@ using namespace nncase::kernels::stackvm;
 template <class T>
 static void layernorm_impl(int inner_size, const T *src, const T *scale,
                            const T *bias, float epsilon, T *dst) {
+    // Keep fractional terms in FP32 during normalization and affine scaling.
+    if constexpr (std::is_same_v<T, half> || std::is_same_v<T, bfloat16>) {
+        const int n = inner_size;
+        float mean = 0.f;
+        for (int i = 0; i < n; ++i)
+            mean += static_cast<float>(src[i]);
+        mean /= static_cast<float>(n);
+        float variance = 0.f;
+        for (int i = 0; i < n; ++i) {
+            const float d = static_cast<float>(src[i]) - mean;
+            variance += d * d;
+        }
+        const float denom = std::sqrt(variance / static_cast<float>(n) + epsilon);
+        for (int i = 0; i < n; ++i) {
+            const float value = (static_cast<float>(src[i]) - mean) / denom;
+            dst[i] = T(value * static_cast<float>(scale[i]) +
+                          static_cast<float>(bias[i]));
+        }
+        return;
+    }
     T mean1 = 0;
     for (auto i = 0; i < inner_size; i++)
         mean1 += src[i] / inner_size;
@@ -111,6 +132,11 @@ result<void> layer_norm_impl2(const T *input, T *output, const T *scale,
         return err(std::errc::not_supported);                                  \
     }
 
+// The RT-Smart RVV GCC 12 backend can reuse the sibling-call target
+// register for a dynamic stack adjustment. Keep a normal call here.
+#if defined(__riscv_vector) && defined(__GNUC__) && __GNUC__ == 12 && !defined(__clang__)
+__attribute__((optimize("no-optimize-sibling-calls")))
+#endif
 result<void> nncase::kernels::stackvm::reference::layer_norm(
     typecode_t typecode, const gsl::byte *input, gsl::byte *output,
     const gsl::byte *scale, const gsl::byte *bias,

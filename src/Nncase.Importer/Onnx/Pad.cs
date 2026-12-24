@@ -39,7 +39,7 @@ namespace Nncase.Importer
             var padValue = GetOptionInputExpr(op, 2)
                 .Match(
                     x => SliceIndex(Stack(new IR.Tuple(x), 0), 0),
-                    () => 0f);
+                    () => Cast(0, input.CheckedDataType));
             return Pad(input, ToNncasePadFormat(pads), padMode, padValue);
         }
 

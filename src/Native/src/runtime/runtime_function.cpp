@@ -1,3 +1,4 @@
+#include <nncase/runtime/diagnostic.h>
 /* Copyright 2019-2021 Canaan Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -173,14 +174,16 @@ result<void> runtime_function::initialize(
 
 result<value_t> runtime_function::invoke(gsl::span<value_t> parameters,
                                          value_t return_value) noexcept {
-    checked_try_var(retval, invoke_core(parameters, return_value));
-    try_var(enable_profiling,
-            module().interp().options().get_scalar_opt<uint8_t>("profiling"));
-    if (enable_profiling) {
-        try_var(entry_func, module().interp().entry_function());
-        if (entry_func == this) {
-            op_profile::print();
+    return diagnose("execute", "runtime_function.invoke", 0, [&]() -> result<value_t> {
+        checked_try_var(retval, invoke_core(parameters, return_value));
+        try_var(enable_profiling,
+                module().interp().options().get_scalar_opt<uint8_t>("profiling"));
+        if (enable_profiling) {
+            try_var(entry_func, module().interp().entry_function());
+            if (entry_func == this) {
+                op_profile::print();
+            }
         }
-    }
-    return ok(retval);
+        return ok(retval);
+    });
 }

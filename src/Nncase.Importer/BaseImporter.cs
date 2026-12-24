@@ -42,6 +42,11 @@ public abstract class BaseImporter
     protected IDumpper Dumpper { get; }
 
     /// <summary>
+    /// Gets a value indicating whether an unsupported operator has been found during conversion.
+    /// </summary>
+    protected bool HasUnsupportedOps => _unsupportedOp.Count > 0;
+
+    /// <summary>
     /// import the model.
     /// </summary>
     /// <returns>IRModule.</returns>
@@ -117,6 +122,7 @@ public abstract class BaseImporter
     {
         if (_unsupportedOp.Count > 0)
         {
+            CompileSession.Diagnostics.UnsupportedOps = _unsupportedOp.ToArray();
             throw new NotSupportedException(
                 $"Not Supported {name} op: {string.Join(',', _unsupportedOp)}");
         }

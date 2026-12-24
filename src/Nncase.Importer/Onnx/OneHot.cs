@@ -15,7 +15,11 @@ namespace Nncase.Importer
             var (indices, depth) = GetInputExprs(op, 0, 1);
             var values = GetInputExpr(op, 2);
             var axis = GetIntAttribute(op, "axis", -1);
-            return OneHot(OneHotMode.ProcessNeg, indices, depth, values, axis);
+            var normalizedIndices = indices.CheckedDataType == DataTypes.Int32
+                || indices.CheckedDataType == DataTypes.Int64
+                ? indices
+                : Cast(indices, DataTypes.Int64);
+            return OneHot(OneHotMode.ProcessNeg, normalizedIndices, depth, values, axis);
         }
     }
 }

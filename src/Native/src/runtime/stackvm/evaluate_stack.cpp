@@ -55,9 +55,15 @@ void evaluate_stack::enlarge() noexcept {
     if (!new_entries)
         fail_fast("Out of memory");
 
+    auto old_size = end_ - entries_;
     entries_ = new_entries;
     top_ = entries_ + top_offset;
     end_ = entries_ + new_size;
+
+    // realloc leaves the added slots uninitialized, but push placement-news over
+    // slots and the destructor destroys every slot up to end_: a garbage slot
+    // that looks like an object releases a random pointer (heap corruption).
+    std::uninitialized_default_construct(entries_ + old_size, end_);
 }
 
 void evaluate_stack::push(stack_entry entry) noexcept {

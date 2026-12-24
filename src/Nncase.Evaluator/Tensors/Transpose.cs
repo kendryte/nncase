@@ -40,7 +40,7 @@ public class TransposeEvaluator : IEvaluator<Transpose>, ITypeInferencer<Transpo
 
                 // input feature map quantParam count should be 1 since input feature map quant is by tensor.
                 Trace.Assert(quantParam.Count == 1);
-                var inputFloat = input.ToArray<float>();
+                var inputFloat = input.ReadArray<float>();
                 for (var i = 0; i < inputFloat.Length; i++)
                 {
                     var inputBufQuant =

@@ -48,24 +48,29 @@ internal class Compiler : ICompiler
 
     public IRModule Module => _module ?? throw new InvalidOperationException("Module has not been imported");
 
+    /// <summary>
+    /// Gets compile session.
+    /// </summary>
+    public CompileSession Session => _compileSession;
+
     /// <inheritdoc/>
     public void ImportIRModule(IRModule module) => _module = module;
 
     public Task<IRModule> ImportTFLiteModuleAsync(Stream content)
     {
-        var module = Importers.ImportTFLite(content, _compileSession);
+        var module = Import("ImportTFLite", () => Importers.ImportTFLite(content, _compileSession));
         return InitializeModuleAsync(module);
     }
 
     public Task<IRModule> ImportOnnxModuleAsync(Stream content)
     {
-        var module = Importers.ImportOnnx(content, _compileSession);
+        var module = Import("ImportOnnx", () => Importers.ImportOnnx(content, _compileSession));
         return InitializeModuleAsync(module);
     }
 
     public Task<IRModule> ImportNcnnModuleAsync(Stream ncnnParam, Stream ncnnBin)
     {
-        var module = Importers.ImportNcnn(ncnnParam, ncnnBin, _compileSession);
+        var module = Import("ImportNcnn", () => Importers.ImportNcnn(ncnnParam, ncnnBin, _compileSession));
         return InitializeModuleAsync(module);
     }
 
@@ -158,6 +163,8 @@ internal class Compiler : ICompiler
             p.Add<Passes.Rules.Neutral.FoldConstCall>();
             p.Add<Passes.Rules.Neutral.FoldNopTranspose>();
             p.Add<Passes.Rules.Neutral.FoldTwoTransposes>();
+            p.Add<Passes.Rules.Neutral.FoldReshapeSoftmaxReshape>();
+            p.Add<Passes.Rules.Neutral.FoldTransposeSoftmaxTranspose>();
             p.Add<FoldRepeatMarker>();
             p.Add<Passes.Rules.WithMarker.FoldTransposeActTranspose>();
             p.Add<Passes.Rules.WithMarker.FoldTransposeBinaryActTranspose>();
@@ -206,6 +213,20 @@ internal class Compiler : ICompiler
             p.Add<Passes.Rules.Neutral.FoldTwoSlices>();
             p.Add<Passes.Rules.Neutral.SpaceToBatchToPad>();
             p.Add<Passes.Rules.Neutral.FoldConv2DAddMul>();
+        });
+
+        // On every suite model whose extraction here stops at the deterministic limit, the search reaches its final
+        // solution within 10 s of deterministic time, so the default 30 s only adds search time.
+        passManager.Add<EGraphExtractPass>().Configure(p => p.MaxDeterministicTime = 10);
+
+        // A convolution whose output is only split by channel becomes one convolution per part, so the parts are not
+        // split on the CPU and requantized by separate KPU calls.
+        passManager.AddWithName<DataflowPass>("SplitConvOutputs").Configure(p =>
+        {
+            p.AddAnalysis<Passes.Analysis.IExprUserAnalysisResult>();
+            p.Add<Passes.Rules.Neutral.SplitConv2DOutputChannels>();
+            p.Add<Passes.Rules.Neutral.SplitSwishConv2DOutputChannels>();
+            p.Add<Passes.Rules.Neutral.SliceSwishConv2DOutputChannels>();
         });
 
         _compileSession.Target.RegisterTargetInDependentPass(passManager, _compileSession.CompileOptions);
@@ -275,6 +296,9 @@ internal class Compiler : ICompiler
     public async Task CompileAsync(IProgress<int>? progress = null, CancellationToken token = default)
     {
         var target = _compileSession.Target;
+        _compileSession.Diagnostics.EnterStage("compile", null);
+        using var profileScope = BeginModuleScope("compile", "Compile");
+        profileScope.AddAttribute("quant_mode", _compileSession.CompileOptions.QuantizeOptions.ModelQuantMode.ToString());
         await RunPassAsync(p => TargetIndependentPass(p), "TargetIndependentPass", progress, token);
         await RunPassAsync(p => RegisterTargetIndependQuantPass(p), "TargetIndependentQuantPass", progress, token);
         if (_compileSession.CompileOptions.ShapeBucketOptions.Enable)
@@ -304,16 +328,89 @@ internal class Compiler : ICompiler
         {
             DumpScope.Current.DumpModule(_module!, "ModuleAfterCompile");
         }
+
+        EndModuleScope(profileScope);
     }
 
     public void Gencode(Stream output)
     {
-        var linkedModel = _modelBuilder.Build(Module);
-        linkedModel.Serialize(output);
+        _compileSession.Diagnostics.EnterStage("gencode", "Gencode");
+        var profiler = _compileSession.Profiler;
+        using var profileScope = profiler.BeginScope("gencode", "Gencode");
+        ILinkedModel linkedModel;
+        using (profiler.BeginScope("gencode", "Build"))
+        {
+            linkedModel = _modelBuilder.Build(Module);
+        }
+
+        using (profiler.BeginScope("gencode", "Serialize"))
+        {
+            var start = output.CanSeek ? output.Position : 0;
+            linkedModel.Serialize(output);
+            if (output.CanSeek)
+            {
+                profileScope.AddCounter("output_bytes", output.Position - start);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Find the call that introduced an invalid type: its own type is invalid while its arguments are not.
+    /// </summary>
+    private static (Call Call, InvalidType Type)? FindFirstInvalidCall(IR.BaseFunction function)
+    {
+        // ExprCollector visits operands before users, so the first match is the earliest failure.
+        foreach (var expr in ExprCollector.Collect(function))
+        {
+            if (expr is Call call && call.CheckedType is InvalidType invalid
+                && call.Arguments.ToArray().All(argument => argument.CheckedType is not InvalidType))
+            {
+                return (call, invalid);
+            }
+        }
+
+        return null;
+    }
+
+    private IRModule Import(string name, Func<IRModule> import)
+    {
+        _compileSession.Diagnostics.EnterStage("import", name);
+        var profiler = _compileSession.Profiler;
+        using var profileScope = profiler.BeginScope("import", name);
+        var module = import();
+        if (profileScope.IsEnabled)
+        {
+            profileScope.Exit(null, profiler.MeasureGraph(module));
+        }
+
+        return module;
+    }
+
+    private ProfileScope BeginModuleScope(string kind, string name)
+    {
+        var profiler = _compileSession.Profiler;
+        if (!profiler.IsEnabled)
+        {
+            return ProfileScope.Disabled;
+        }
+
+        var scope = profiler.CreateAccumulatedScope(kind, name);
+        scope.Enter(null, profiler.MeasureGraph(_module));
+        return scope;
+    }
+
+    private void EndModuleScope(ProfileScope scope)
+    {
+        if (scope.IsEnabled)
+        {
+            scope.Exit(null, _compileSession.Profiler.MeasureGraph(_module));
+        }
     }
 
     private async Task<IRModule> InitializeModuleAsync(IRModule module)
     {
+        _compileSession.Diagnostics.EnterStage("initialize", null);
+        using var profileScope = _compileSession.Profiler.BeginScope("initialize", "InitializeModule");
         _module = module;
 
         if (_dumpper.IsEnabled(DumpFlags.Compile))
@@ -330,7 +427,17 @@ internal class Compiler : ICompiler
         var inferSucc = CompilerServices.InferenceType(module.Entry!);
         if (!inferSucc)
         {
-            throw new InvalidOperationException("InferShape Failed For This Model!");
+            var diagnostics = _compileSession.Diagnostics;
+            diagnostics.StageName = "InferType";
+            var message = "InferShape Failed For This Model!";
+            if (FindFirstInvalidCall(module.Entry!) is (Call call, InvalidType invalid))
+            {
+                diagnostics.NodeOp = call.Target.GetType().Name;
+                diagnostics.NodeName = call.Metadata.OutputNames is { Count: > 0 } names ? names[0] : null;
+                message += $" First invalid node: {diagnostics.NodeOp} '{diagnostics.NodeName}': {invalid.Reason}";
+            }
+
+            throw new InvalidOperationException(message);
         }
 
         return module;
@@ -352,9 +459,17 @@ internal class Compiler : ICompiler
     private async Task RunPassAsync(Action<IPassManager> register, string name, IProgress<int>? progress = null, CancellationToken token = default)
     {
         var newName = $"{_runPassCount++}_" + name;
+        var diagnostics = _compileSession.Diagnostics;
+        diagnostics.StageName = newName;
+        diagnostics.Pass = null;
+        diagnostics.Function = null;
         var pmgr = _compileSession.CreatePassManager(newName);
         register(pmgr);
+        using var profileScope = BeginModuleScope("stage", newName);
         _module = await pmgr.RunAsync(Module).ConfigureAwait(false);
+        EndModuleScope(profileScope);
+        diagnostics.Pass = null;
+        diagnostics.Function = null;
 
         if (_dumpper.IsEnabled(DumpFlags.Compile))
         {

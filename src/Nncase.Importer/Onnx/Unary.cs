@@ -15,5 +15,21 @@ namespace Nncase.Importer
             var input = GetInputExpr(op, 0);
             return F.Math.Unary(unaryOp, input);
         }
+
+        private Expr VisitTan(NodeProto op)
+        {
+            var input = GetInputExpr(op, 0);
+            return F.Math.Div(F.Math.Sin(input), F.Math.Cos(input));
+        }
+
+        private Expr VisitRound(NodeProto op)
+        {
+            var input = GetInputExpr(op, 0);
+            var zero = F.Tensors.Cast(0, input.CheckedDataType);
+            return F.Tensors.Where(
+                F.Math.LessThan(input, zero),
+                F.Math.Neg(F.Math.Round(F.Math.Neg(input))),
+                F.Math.Round(input));
+        }
     }
 }

@@ -305,7 +305,36 @@ result<void> optimized_safe_softmax(const float *input, float *output,
     for (size_t i = 0; i < positive_axis; i++)
         out_side *= in_shape[i];
 
-    if (positive_axis == (ndim - 1)) {
+    if (positive_axis == (ndim - 1) && axis_dim <= vsetvlmax_e32m4()) {
+        // Short last axis (e.g. 16 in YOLO DFL): one row fits in one register, so
+        // memory is read and written once, avoiding the fixed cost of the 3 loops
+        // and the m8 reduction merge below; exp uses a degree-3 polynomial.
+        const size_t vl = vsetvl_e32m4(axis_dim);
+        const float k = beta * 1.44269504088896341f;
+        const auto k0 = vfmv_v_f_f32m4(0x1.fff694p-1f, vl);
+        const auto k1 = vfmv_v_f_f32m4(0x1.62f31ap-1f, vl);
+        const auto k2 = vfmv_v_f_f32m4(0x1.f0ddccp-3f, vl);
+        constexpr float c3 = 0x1.c3f6a8p-5f;
+        const auto vinit_max = vfmv_s_f_f32m1(vundefined_f32m1(), -std::numeric_limits<float>::infinity(), 1);
+        const auto vinit_sum = vfmv_s_f_f32m1(vundefined_f32m1(), 0.0f, 1);
+        for (size_t i = 0; i < out_side; i++) {
+            const float *pin = input + i * axis_dim;
+            float *pout = output + i * axis_dim;
+            auto x = vle32_v_f32m4(pin, vl);
+            float max_val = vfmv_f_s_f32m1_f32(vfredmax_vs_f32m4_f32m1(vinit_max, x, vinit_max, vl));
+            auto y = vfmadd_vf_f32m4(x, k, vfmv_v_f_f32m4(-max_val * k, vl), vl);
+            y = vfmax_vf_f32m4(y, -126.0f, vl);
+            auto ni = vfcvt_x_f_v_i32m4(y, vl);
+            auto f = vfsub_vv_f32m4(y, vfcvt_f_x_v_f32m4(ni, vl), vl);
+            auto q = vfmacc_vf_f32m4(k2, c3, f, vl);
+            q = vfmadd_vv_f32m4(q, f, k1, vl);
+            q = vfmadd_vv_f32m4(q, f, k0, vl);
+            auto pow2n = vreinterpret_v_i32m4_f32m4(vsll_vx_i32m4(vadd_vx_i32m4(ni, 127, vl), 23, vl));
+            auto v0 = vfmul_vv_f32m4(q, pow2n, vl);
+            float sum_val = vfmv_f_s_f32m1_f32(vfredusum_vs_f32m4_f32m1(vinit_sum, v0, vinit_sum, vl));
+            vse32_v_f32m4(pout, vfmul_vf_f32m4(v0, 1.0f / sum_val, vl), vl);
+        }
+    } else if (positive_axis == (ndim - 1)) {
         const size_t vl_max = vsetvlmax_e32m8();
         for (size_t i = 0; i < out_side; i++) {
             const float *ptr_in_base = (const float *)input + i * axis_dim;
@@ -320,43 +349,58 @@ result<void> optimized_safe_softmax(const float *input, float *output,
             size_t n = axis_dim;
             const float *p = ptr_in_base;
 
-            for (size_t vl; n > 0; n -= vl, p += vl) {
-                vl = vsetvl_e32m8(n);
-                auto v0 = vle32_v_f32m8(p, vl);
-                v_max_acc = vfmax_vv_f32m8(v_max_acc, v0, vl);
-            }
+            // Only full vectors may update an accumulator reduced at VLMAX.
+            // A short operation can overwrite its inactive lanes on RVV.
+            for (; n >= vl_max; n -= vl_max, p += vl_max)
+                v_max_acc = vfmax_vv_f32m8(v_max_acc, vle32_v_f32m8(p, vl_max), vl_max);
 
             auto v_scalar_max = vfmv_s_f_f32m1(vundefined_f32m1(), max_val, 1);
             v_scalar_max = vfredmax_vs_f32m8_f32m1(v_scalar_max, v_max_acc,
                                                    v_scalar_max, vl_max);
+            if (n)
+                v_scalar_max = vfredmax_vs_f32m8_f32m1(
+                    v_scalar_max, vle32_v_f32m8(p, n), v_scalar_max, n);
             max_val = vfmv_f_s_f32m1_f32(v_scalar_max);
 
             // -----------------------------------------------------------
             // Pass 2: Exp & Global Sum
             // -----------------------------------------------------------
-            auto v_sum_acc = vfmv_v_f_f32m8(0.0f, vl_max);
-
+            // Subtract first so a large common offset cannot erase the residual.
+            // Cody-Waite range reduction, followed by a degree-five exponential.
             n = axis_dim;
             p = ptr_in_base;
             float *pout = ptr_out_base;
-
-            for (size_t vl; n > 0; n -= vl, p += vl, pout += vl) {
-                vl = vsetvl_e32m8(n);
-                auto v0 = vle32_v_f32m8(p, vl);
-                v0 = vfsub_vf_f32m8(v0, max_val, vl);
-                if (beta != 1.0f)
-                    v0 = vfmul_vf_f32m8(v0, beta, vl);
-                v0 = safe_softmax_exp(v0, vl);
-                v_sum_acc = vfadd_vv_f32m8(v_sum_acc, v0, vl);
-                vse32_v_f32m8(pout, v0, vl);
+            const size_t vl_full = vsetvlmax_e32m4();
+            auto acc = vfmv_v_f_f32m4(0.f, vl_full);
+            auto sum = vfmv_s_f_f32m1(vundefined_f32m1(), 0.f, 1);
+            const auto c0 = vfmv_v_f_f32m4(1.f, vl_full);
+            const auto c2 = vfmv_v_f_f32m4(0.49999085f, vl_full);
+            const auto c3 = vfmv_v_f_f32m4(0.16666536f, vl_full);
+            const auto c4 = vfmv_v_f_f32m4(0.04191751f, vl_full);
+            for (size_t vl; n; n -= vl, p += vl, pout += vl) {
+                vl = std::min(n, vl_full);
+                auto x = vfsub_vf_f32m4(vle32_v_f32m4(p, vl), max_val, vl);
+                x = vfmax_vf_f32m4(vfmul_vf_f32m4(x, beta, vl), -87.33f, vl);
+                auto ni = vfcvt_x_f_v_i32m4(vfmul_vf_f32m4(x, 1.44269504089f, vl), vl);
+                auto nf = vfcvt_f_x_v_f32m4(ni, vl);
+                x = vfmacc_vf_f32m4(x, -0.693359375f, nf, vl);
+                x = vfmacc_vf_f32m4(x, 0.00021219444005469f, nf, vl);
+                auto q = vfmacc_vf_f32m4(c4, 0.00836915f, x, vl);
+                q = vfmadd_vv_f32m4(q, x, c3, vl);
+                q = vfmadd_vv_f32m4(q, x, c2, vl);
+                q = vfmadd_vv_f32m4(q, x, c0, vl);
+                q = vfmadd_vv_f32m4(q, x, c0, vl);
+                auto factor = vreinterpret_v_i32m4_f32m4(vsll_vx_i32m4(vadd_vx_i32m4(ni, 127, vl), 23, vl));
+                auto value = vfmul_vv_f32m4(q, factor, vl);
+                if (vl == vl_full)
+                    acc = vfadd_vv_f32m4(acc, value, vl);
+                else
+                    sum = vfredusum_vs_f32m4_f32m1(sum, value, sum, vl);
+                vse32_v_f32m4(pout, value, vl);
             }
+            sum = vfredusum_vs_f32m4_f32m1(sum, acc, sum, vl_full);
+            float sum_val = vfmv_f_s_f32m1_f32(sum);
 
-            auto v_scalar_sum = vfmv_s_f_f32m1(vundefined_f32m1(), 0.0f, 1);
-            v_scalar_sum = vfredusum_vs_f32m8_f32m1(v_scalar_sum, v_sum_acc,
-                                                    v_scalar_sum, vl_max);
-            float sum_val = vfmv_f_s_f32m1_f32(v_scalar_sum);
-
-            // -----------------------------------------------------------
             // Pass 3: Normalize
             // -----------------------------------------------------------
             float inv_sum = 1.0f / sum_val;

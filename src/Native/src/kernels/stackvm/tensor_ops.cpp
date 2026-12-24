@@ -15,7 +15,9 @@
 #include "optimized/opt_ops.h"
 #include "reference/ref_ops.h"
 #include "shape_infer.h"
+#include <algorithm>
 #include <cstring>
+#include <numeric>
 #include <nncase/kernels/kernel_utils.h>
 #include <nncase/kernels/stackvm/tensor_ops.h>
 #include <nncase/runtime/runtime_tensor.h>
@@ -103,10 +105,17 @@ result<value_t> kernels::stackvm::broadcast(value_t input, value_t shape,
     try_var(typecode, to_typecode(dtype));
     try_dims(out_shape, shape);
     try_output(out_mem, output, dtype, out_shape);
-    try_(reference::broadcast(typecode, input_mem, out_mem,
-                              input_tensor->shape(), input_tensor->strides(),
-                              output_tensor->shape(), output_tensor->strides(),
-                              context));
+    if (is_contiguous(input_tensor) && is_contiguous(output_tensor)) {
+        try_(optimized::broadcast(typecode, input_mem, out_mem,
+                                  input_tensor->shape(),
+                                  output_tensor->shape(), context));
+    } else {
+        try_(reference::broadcast(typecode, input_mem, out_mem,
+                                  input_tensor->shape(),
+                                  input_tensor->strides(),
+                                  output_tensor->shape(),
+                                  output_tensor->strides(), context));
+    }
     return ok(output);
 }
 
@@ -542,9 +551,11 @@ result<value_t> nncase::kernels::stackvm::lstm(
         x_tensor->shape(), initial_h_tensor->shape(), initial_c_tensor->shape(),
         direction, layout, hidden_size_value, output_size_value);
     try_tuple_output(out_tuple, output, dt_float32, output_shapes);
+    auto output_h = output_size_value > 1 ? out_tuple[1] : nullptr;
+    auto output_c = output_size_value > 2 ? out_tuple[2] : nullptr;
     try_(reference::lstm(
         type, x_mem, w_mem, r_mem, b_mem, initial_h_mem, initial_c_mem,
-        out_tuple[0], out_tuple[1], out_tuple[2], x_tensor->shape(),
+        out_tuple[0], output_h, output_c, x_tensor->shape(),
         initial_h_tensor->shape(), initial_c_tensor->shape(), output_shapes[0],
         w_tensor->shape(), r_tensor->shape(), direction));
     KERNEL_FINISH;
@@ -984,19 +995,22 @@ inline bool is_nop_slice([[maybe_unused]] const axes_t &begin,
                          [[maybe_unused]] const axes_t &end,
                          [[maybe_unused]] const axes_t &axes,
                          [[maybe_unused]] const axes_t &strides,
-                         [[maybe_unused]] const dims_t &in_shape) {
+                         [[maybe_unused]] gsl::span<const size_t> in_shape) {
 #ifdef SKIP_NOP
     return false;
 #else
-    if (begin.size() != in_shape.size()) {
+    if (begin.size() != in_shape.size() || end.size() != in_shape.size() ||
+        axes.size() != in_shape.size()) {
         return false;
     }
     if (!std::all_of(begin.begin(), begin.end(),
                      [](auto x) { return x == 0; })) {
         return false;
     }
-    for (int i = 0; i < in_shape.size(); ++i) {
-        if (end[i] < in_shape[i]) {
+    for (size_t i = 0; i < axes.size(); ++i) {
+        const auto axis = positive_index(axes[i], in_shape.size());
+        if (axis >= in_shape.size() || end[i] < 0 ||
+            static_cast<uint64_t>(end[i]) < in_shape[axis]) {
             return false;
         }
     }
@@ -1004,7 +1018,14 @@ inline bool is_nop_slice([[maybe_unused]] const axes_t &begin,
                      [](auto x) { return x == 1; })) {
         return false;
     }
-    // todo: check axes
+    for (size_t i = 0; i < axes.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (positive_index(axes[j], in_shape.size()) ==
+                positive_index(axes[i], in_shape.size())) {
+                return false;
+            }
+        }
+    }
     return true;
 #endif
 }
@@ -1019,7 +1040,8 @@ result<value_t> nncase::kernels::stackvm::slice(value_t input, value_t begins,
     try_axes(axes_value, axes);
     try_axes(strides_value, strides);
     auto in_shape = input_tensor->shape();
-    if (is_nop_slice(begins_value, ends_value, axes_value, strides_value,
+    if (output.empty() &&
+        is_nop_slice(begins_value, ends_value, axes_value, strides_value,
                      in_shape)) {
         return ok(input);
     }
@@ -1231,10 +1253,52 @@ nncase::kernels::stackvm::transpose(value_t input, value_t perm, value_t output,
     auto out_shape = transpose_infer_shape(input_tensor->shape(), perm_value);
     try_output(out_mem, output, dt, out_shape);
 
-    if (out_shape.size() == 4) {
-        try_(optimized::transpose(dt, input_mem, out_mem, input_tensor->shape(),
-                                  perm_value, input_tensor->strides(),
+    // Merge input dimensions that stay adjacent and in order under perm, so
+    // that rank-5/6 transposes (DepthToSpace, patch reshuffles) reach the
+    // 4-D optimized kernel; a pure data movement, same bytes.
+    dims_t in_dims, new_perm;
+    if (is_contiguous(input_tensor) && is_contiguous(output_tensor)) {
+        const auto rank = perm_value.size();
+        std::vector<dims_t> groups;
+        for (size_t i = 0; i < rank; i++) {
+            auto axis = (size_t)perm_value[i];
+            if (i > 0 && axis == (size_t)perm_value[i - 1] + 1) {
+                groups.back().push_back(axis);
+            } else {
+                groups.push_back({axis});
+            }
+        }
+        // groups are in output order; number them by input order
+        std::vector<size_t> order(groups.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return groups[a][0] < groups[b][0];
+        });
+        std::vector<size_t> input_pos(groups.size());
+        for (size_t i = 0; i < order.size(); i++) {
+            input_pos[order[i]] = i;
+            size_t d = 1;
+            for (auto axis : groups[order[i]])
+                d *= input_tensor->shape()[axis];
+            in_dims.push_back(d);
+        }
+        for (size_t g = 0; g < groups.size(); g++)
+            new_perm.push_back(input_pos[g]);
+        while (in_dims.size() < 4) {
+            in_dims.insert(in_dims.begin(), 1);
+            for (auto &p : new_perm)
+                p++;
+            new_perm.insert(new_perm.begin(), 0);
+        }
+    }
+
+    if (in_dims.size() == 4) {
+        try_(optimized::transpose(dt, input_mem, out_mem, in_dims, new_perm,
+                                  input_tensor->strides(),
                                   output_tensor->strides(), context));
+    } else if (!in_dims.empty()) {
+        try_(optimized::transpose_nd(dt, input_mem, out_mem, in_dims,
+                                     new_perm));
     } else {
         try_(reference::transpose(dt, input_mem, out_mem, input_tensor->shape(),
                                   perm_value, input_tensor->strides(),

@@ -73,7 +73,15 @@ public class OneHotEvaluator : IEvaluator<OneHot>, ITypeInferencer<OneHot>, ICos
         if (context.GetArgument(target, OneHot.Axis) is TensorConst axisValue
             && context.GetArgument(target, OneHot.Depth) is TensorConst depthValue)
         {
-            var newShape = indices.Shape.InsertAndClone(axisValue.Value.ToScalar<int>(), depthValue.Value.ToScalar<int>());
+            var outputRank = indices.Shape.Rank + 1;
+            var axis = axisValue.Value.ToScalar<int>();
+            axis = axis < 0 ? axis + outputRank : axis;
+            if (axis < 0 || axis >= outputRank)
+            {
+                return new InvalidType($"OneHot axis {axisValue.Value.ToScalar<int>()} is out of range for output rank {outputRank}");
+            }
+
+            var newShape = indices.Shape.InsertAndClone(axis, depthValue.Value.ToScalar<int>());
             return new TensorType(values.DType, newShape);
         }
 

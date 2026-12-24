@@ -31,6 +31,16 @@ internal sealed class DataFlowRewriter : ExprRewriter
         _options = options;
     }
 
+    /// <summary>
+    /// Gets pattern matches.
+    /// </summary>
+    public int Matches { get; private set; }
+
+    /// <summary>
+    /// Gets applied rewrites.
+    /// </summary>
+    public int Changes { get; private set; }
+
     protected override Expr DefaultRewriteLeaf(Expr expr)
     {
         if ((_options.RewriteOnce, IsMutated) switch
@@ -41,10 +51,12 @@ internal sealed class DataFlowRewriter : ExprRewriter
 
          && CompilerServices.TryMatchRoot(expr, _rule.Pattern, _options.MatchOptions, out var match))
         {
+            Matches++;
             var replace = _rule.GetReplace(match, _options)?.InheritMetaData(expr);
 
             if (replace != null)
             {
+                Changes++;
                 _dontInheritExprs.Add(replace);
 
                 return replace;

@@ -2,3 +2,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/nncaseruntimeTargets.cmake)
 
 set(nncaseruntime_INCLUDE_DIRS ${CMAKE_CURRENT_LIST_DIR}/../../../include)
 set(nncaseruntime_LIBS ${CMAKE_CURRENT_LIST_DIR}/../../libNncase.Runtime.Native.a)
+if ("@NNCASE_RTOS_RUNTIME@" STREQUAL "ON")
+  set(nncaseruntime_RTOS_LINKER_SCRIPT
+    ${CMAKE_CURRENT_LIST_DIR}/../../../share/nncase/toolchains/k230.rtos.link.lds)
+  list(APPEND nncaseruntime_LIBS -Wl,--wrap=__tls_get_addr
+    -Wl,--undefined=__wrap___tls_get_addr -Wl,--eh-frame-hdr)
+endif()

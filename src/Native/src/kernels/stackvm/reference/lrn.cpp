@@ -79,7 +79,7 @@ result<void> lrn_impl2(typecode_t type, const T *input, float alpha, float beta,
             std::make_unique<T[]>(runtime::compute_size(tmp_out_shape));
         try_(slice(type, IN_BYTE_CAST(square_data.get()),
                    OUT_CAST(gsl::byte, slice_out.get()), in_shape, in_strides,
-                   out_strides, begins, ends, strides,
+                   tmp_out_strides, begins, ends, strides,
                    default_kernel_context()));
 
         auto keep_dims = true;

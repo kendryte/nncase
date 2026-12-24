@@ -15,24 +15,28 @@ public static class RulesUtility
     /// <returns>axis, if not found return -1.</returns>
     public static int FindSqueezeAxis(int[] oldShape, int[] newShape)
     {
-        if (oldShape.Length <= newShape.Length)
+        if (oldShape.Length != newShape.Length + 1)
         {
             return -1;
         }
 
-        var indices = Enumerable.Range(0, oldShape.Length).ToList();
-        foreach (var dim in newShape)
+        // A squeeze removes exactly one size-1 axis and keeps the other dimensions in order. Matching dimension
+        // values regardless of position took merges such as [1,16,16,64] -> [1,16,1024] for a squeeze of axis 3.
+        // Ambiguous cases (several removable size-1 axes) stay unmatched, as before.
+        var axis = -1;
+        for (int i = 0; i < oldShape.Length; i++)
         {
-            for (int i = 0; i < oldShape.Length; i++)
+            if (oldShape[i] == 1 && oldShape.Take(i).Concat(oldShape.Skip(i + 1)).SequenceEqual(newShape))
             {
-                if (oldShape[i] == dim && indices.IndexOf(i) != -1)
+                if (axis != -1)
                 {
-                    indices.Remove(i);
+                    return -1;
                 }
+
+                axis = i;
             }
         }
 
-        var oneindex = (indices.Count == 1) ? indices[0] : -1;
-        return oneindex;
+        return axis;
     }
 }

@@ -24,6 +24,7 @@ public sealed class CompileSession : IServiceProvider, IDisposable
 
     private bool _disposedValue;
     private ICompiler? _compiler;
+    private CompileProfiler? _profiler;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CompileSession"/> class.
@@ -52,6 +53,31 @@ public sealed class CompileSession : IServiceProvider, IDisposable
     /// Gets compiler.
     /// </summary>
     public ICompiler Compiler => _compiler ??= this.GetRequiredService<ICompiler>();
+
+    /// <summary>
+    /// Gets where the compiler currently is, used to report failures with context.
+    /// </summary>
+    public CompileDiagnosticContext Diagnostics { get; } = new();
+
+    /// <summary>
+    /// Gets compile profiler, disabled unless <see cref="CompileProfiler.PathEnvName"/> is set.
+    /// </summary>
+    public CompileProfiler Profiler
+    {
+        get
+        {
+            if (_profiler is null)
+            {
+                var profiler = CompileProfiler.Create(this);
+                if (Interlocked.CompareExchange(ref _profiler, profiler, null) is not null)
+                {
+                    profiler.Dispose();
+                }
+            }
+
+            return _profiler!;
+        }
+    }
 
     /// <summary>
     /// Create new compile session.
@@ -93,6 +119,7 @@ public sealed class CompileSession : IServiceProvider, IDisposable
         {
             if (disposing)
             {
+                _profiler?.Dispose();
                 _serviceProvider.Dispose();
             }
 

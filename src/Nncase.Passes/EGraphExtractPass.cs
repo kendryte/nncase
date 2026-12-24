@@ -22,10 +22,17 @@ public sealed class EGraphExtractPass : Pass<IEGraph, BaseFunction>
         _costEvaluator = costEvaluator;
     }
 
+    /// <summary>
+    /// Gets or sets the CP-SAT deterministic time limit in seconds; null uses the extractor default.
+    /// </summary>
+    public int? MaxDeterministicTime { get; set; }
+
     protected override Task<BaseFunction> RunCoreAsync(IEGraph input, RunPassContext context)
     {
-        var post = (BaseFunction)input.Extract(input.Root!, _costEvaluator, Array.Empty<EGraphExtractConstrains>());
+        var post = (BaseFunction)input.Extract(input.Root!, _costEvaluator, Array.Empty<EGraphExtractConstrains>(), MaxDeterministicTime);
+        var dceStart = System.Diagnostics.Stopwatch.GetTimestamp();
         IRHelpers.DCE(post);
+        Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddTicksCounter("extract_dce_us", System.Diagnostics.Stopwatch.GetTimestamp() - dceStart);
         return Task.FromResult(post);
     }
 

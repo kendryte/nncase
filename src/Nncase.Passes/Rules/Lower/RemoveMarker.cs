@@ -20,10 +20,18 @@ namespace Nncase.Passes.Rules.Lower;
 public sealed partial class RemoveMarker : IRewriteRule
 {
     /// <inheritdoc/>
-    public IPattern Pattern { get; } = IsMarker("remove_marker", s => true, IsWildcard("target"), IsWildcard("attribute"));
+    public IPattern Pattern { get; } = IsMarker("marker", s => true, IsWildcard("target"), IsWildcard("attribute"));
 
-    private Expr? GetReplace(Expr target, Expr attribute)
+    private Expr? GetReplace(Marker marker, Expr target, Expr attribute)
     {
+        // Lowerings after marker removal still need to know whether the value fits their storage type.
+        if (marker.Name == WellknownMarkerNames.RangeOf && attribute is TensorConst { Value: { Length: 2 } range }
+            && range.ElementType == DataTypes.Float32)
+        {
+            var values = range.ToArray<float>();
+            target.Metadata.Range = new ValueRange<float>(values[0], values[1]);
+        }
+
         return target;
     }
 }

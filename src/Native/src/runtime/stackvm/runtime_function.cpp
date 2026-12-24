@@ -15,6 +15,7 @@
 #include "runtime_function.h"
 #include <nncase/runtime/dbg.h>
 #include <nncase/runtime/interpreter.h>
+#include <nncase/runtime/diagnostic.h>
 #include <nncase/runtime/runtime_op_utility.h>
 
 using namespace nncase;
@@ -44,7 +45,15 @@ result<value_t> stackvm_runtime_function::invoke_core(
     }
 
     //    module().interp().options().get<std::string>("dump_path");
-    try_(run(text_));
+    auto execution = run(text_);
+    if (execution.is_err()) {
+        auto module_id = module().interp().find_id_by_module(&module());
+        auto function_id = module().find_id_by_function(this);
+        if (module_id.is_ok() && function_id.is_ok())
+            record_execution_failure(execution.unwrap_err(), module_id.unwrap(),
+                                     function_id.unwrap(), pc());
+        return err(execution.unwrap_err());
+    }
 
     auto ret = stack_.pop();
     CHECK_WITH_ERR(ret.is_object(), nncase_errc::stackvm_illegal_instruction);

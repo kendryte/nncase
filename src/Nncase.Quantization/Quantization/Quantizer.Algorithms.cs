@@ -4,6 +4,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -29,8 +31,64 @@ internal partial class Quantizer
         return new ValueRange<float>(min, max);
     }
 
+    private static List<float> Zeros(int count) => Enumerable.Repeat(0f, count).ToList();
+
     private static List<float> Smooth(List<float> p, int boxPts = 512)
     {
+        // Histogram counts are exact nonnegative integers. If their total is at most 2^24,
+        // every addition in the scalar float window is exact. An integer rolling sum then
+        // produces the same float numerator and division, without reassociating general floats.
+        const long maxExactCount = 1L << 24;
+        long total = 0;
+        bool exactIntegerHistogram = boxPts > 0;
+        foreach (var count in p)
+        {
+            if (!float.IsFinite(count) || count < 0 || count > maxExactCount || count != MathF.Truncate(count))
+            {
+                exactIntegerHistogram = false;
+                break;
+            }
+
+            total += (long)count;
+            if (total > maxExactCount)
+            {
+                exactIntegerHistogram = false;
+                break;
+            }
+        }
+
+        if (exactIntegerHistogram)
+        {
+            var result = new List<float>(p.Count);
+            int right = boxPts / 2;
+            int left = boxPts - 1 - right;
+            long sum = 0;
+            for (int i = 0; i < p.Count && i <= right; i++)
+            {
+                sum += (long)p[i];
+            }
+
+            for (int i = 0; i < p.Count; i++)
+            {
+                result.Add((float)sum / boxPts);
+                long leaving = (long)i - left;
+                long entering = (long)i + right + 1;
+                if (leaving >= 0 && leaving < p.Count)
+                {
+                    sum -= (long)p[(int)leaving];
+                }
+
+                if (entering < p.Count)
+                {
+                    sum += (long)p[(int)entering];
+                }
+            }
+
+            Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddCounter("smooth_exact_integer", 1);
+            return result;
+        }
+
+        Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddCounter("smooth_scalar_fallback", 1);
         var ret = new List<float>(new float[p.Count]);
         var pExpand = new List<float>(new float[boxPts - 1]);
         var pExpand2 = new List<float>(new float[boxPts - 1]);
@@ -51,24 +109,19 @@ internal partial class Quantizer
         return ret;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static List<float> SmoothDistribution(List<float> p, float eps = 0.0001f)
     {
-        var isZeros = new List<int>(new int[p.Count]);
-        var isNonZeros = new List<int>(new int[p.Count]);
         var nZeros = 0;
         var nNonZeros = 0;
         for (int i = 0; i < p.Count; i++)
         {
             if (p[i] == 0)
             {
-                isZeros[i] = 1;
                 nZeros++;
-                isNonZeros[i] = 0;
             }
             else
             {
-                isZeros[i] = 0;
-                isNonZeros[i] = 1;
                 nNonZeros++;
             }
         }
@@ -85,15 +138,17 @@ internal partial class Quantizer
             return new List<float>();
         }
 
+        // Same arithmetic as adding (eps * isZero) - (eps1 * isNonZero) with 0/1 flags, without the flag lists.
         var ret = p;
         for (int i = 0; i < p.Count; i++)
         {
-            ret[i] += (eps * isZeros[i]) - (eps1 * isNonZeros[i]);
+            ret[i] += p[i] == 0 ? (eps * 1f) - (eps1 * 0f) : (eps * 0f) - (eps1 * 1f);
         }
 
         return ret;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static float ComputeKld(List<float> p, List<float> q)
     {
         if (p.Count == 0 || q.Count == 0 || p.Count != q.Count)
@@ -126,12 +181,15 @@ internal partial class Quantizer
         return d;
     }
 
-    private static void GetKldOptRanges(int lowerThreshold, int upperThreshold, int dstBinSize, ref List<float> srcBin, ref float minKld, ref Tuple<int, int> betterThreshold)
+    // This loop-heavy search runs during short-lived compiler processes. Optimize it on first use
+    // rather than measuring a varying mixture of Tier0/OSR/Tier1 code during parallel marker searches.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void GetKldOptRanges(int lowerThreshold, int upperThreshold, int dstBinSize, ref List<float> srcBin, ref float minKld, ref Tuple<int, int> betterThreshold, KldWorkspace? workspace = null)
     {
         var srcRange = upperThreshold - lowerThreshold;
         var srcPerBin = srcRange / dstBinSize;
 
-        var rangeDist = new List<float>(new float[upperThreshold - lowerThreshold]);
+        var rangeDist = workspace?.ResetRange(srcRange) ?? Zeros(srcRange);
         for (int i = 0; i < upperThreshold - lowerThreshold; i++)
         {
             rangeDist[i] = srcBin[i + lowerThreshold];
@@ -150,7 +208,7 @@ internal partial class Quantizer
         }
 
         // quant dist
-        var qDist = new List<float>(new float[dstBinSize]);
+        var qDist = workspace?.ResetQuantized(dstBinSize) ?? Zeros(dstBinSize);
         for (int i = 0; i < dstBinSize; i++)
         {
             var start = i * srcPerBin;
@@ -166,7 +224,7 @@ internal partial class Quantizer
         }
 
         // upsample quant dist
-        var upsQDist = new List<float>(new float[srcRange]);
+        var upsQDist = workspace?.ResetUpsampled(srcRange) ?? Zeros(srcRange);
         for (int i = 0; i < dstBinSize; i++)
         {
             var start = i * srcPerBin;
@@ -195,7 +253,7 @@ internal partial class Quantizer
             }
         }
 
-        var ups2QDist = new List<float>(new float[srcBin.Count]);
+        var ups2QDist = workspace?.ResetFull(srcBin.Count) ?? Zeros(srcBin.Count);
 
         // left outliers
         var count2 = 0;
@@ -263,5 +321,43 @@ internal partial class Quantizer
         }
 
         // return Tuple.Create(betterThreshold, minKld, srcBin);
+    }
+
+    // One workspace belongs to one marker search, never to parallel markers or compilations.
+    // Reset both logical lengths and every element: later searches may grow after shrinking.
+    private sealed class KldWorkspace
+    {
+        private readonly List<float> _range = new();
+        private readonly List<float> _quantized = new();
+        private readonly List<float> _upsampled = new();
+        private readonly List<float> _full = new();
+
+        public List<float> ResetRange(int count) => Reset(_range, count);
+
+        public List<float> ResetQuantized(int count) => Reset(_quantized, count);
+
+        public List<float> ResetUpsampled(int count) => Reset(_upsampled, count);
+
+        public List<float> ResetFull(int count) => Reset(_full, count);
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private static List<float> Reset(List<float> buffer, int count)
+        {
+            if (buffer.Count > count)
+            {
+                buffer.RemoveRange(count, buffer.Count - count);
+            }
+            else
+            {
+                buffer.EnsureCapacity(count);
+                while (buffer.Count < count)
+                {
+                    buffer.Add(0f);
+                }
+            }
+
+            CollectionsMarshal.AsSpan(buffer).Clear();
+            return buffer;
+        }
     }
 }

@@ -22,6 +22,11 @@ public class IRMetadata
     /// Gets or sets outputs names.
     /// </summary>
     public IReadOnlyList<string>? OutputNames { get; set; }
+
+    /// <summary>
+    /// Gets or sets the calibrated value range of the output, kept when its RangeOf marker is removed.
+    /// </summary>
+    public ValueRange<float>? Range { get; set; }
 }
 
 /// <summary>

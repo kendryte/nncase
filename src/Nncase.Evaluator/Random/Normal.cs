@@ -25,7 +25,7 @@ public class NormalEvaluator : IEvaluator<Normal>, ITypeInferencer<Normal>, ICos
         // 1 is float, onnx only support float/half/double
         if (shape.Length == 0)
         {
-            var f = OrtKI.RandomNormal(1, mean, scale, seed, new long[] { 1 }).ToArray<float>()[0];
+            var f = OrtKI.RandomNormal(1, mean, scale, seed, new long[] { 1 }).ReadArray<float>()[0];
             return Value.FromTensor(Tensor.FromScalar(f).CastTo(random.Type));
         }
 

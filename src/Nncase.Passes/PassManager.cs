@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -117,6 +118,13 @@ internal sealed class PassManager : IPassManager
         return module;
     }
 
+    private static ProfileScope CreatePassScope(CompileProfiler profiler, IPass pass, int index)
+    {
+        var scope = profiler.CreateAccumulatedScope("pass", $"{index}_{pass.Name}");
+        scope.AddAttribute("pass_type", pass.GetType().Name);
+        return scope;
+    }
+
     private T ActivatePass<T>(params object[] parameters)
         where T : class, IPass
     {
@@ -188,16 +196,33 @@ internal sealed class PassManager : IPassManager
         public override async Task<IRModule> RunAsync(IRModule module)
         {
             bool replaced = false;
-            for (int i = 0; i < module.Functions.Count; i++)
+            var profiler = _compileSession.Profiler;
+            var scopes = profiler.IsEnabled
+                ? Passes.Select((pass, i) => CreatePassScope(profiler, pass, StartPassIndex + i)).ToArray()
+                : null;
+            try
             {
-                var pre = module.Functions[i];
-                var runner = new Runner(_compileSession, pre, Passes, StartPassIndex);
-                var post = await runner.RunAsync();
-
-                if (!object.ReferenceEquals(pre, post))
+                for (int i = 0; i < module.Functions.Count; i++)
                 {
-                    module.Replace(i, post);
-                    replaced = true;
+                    var pre = module.Functions[i];
+                    var runner = new Runner(_compileSession, pre, Passes, StartPassIndex, scopes);
+                    var post = await runner.RunAsync();
+
+                    if (!object.ReferenceEquals(pre, post))
+                    {
+                        module.Replace(i, post);
+                        replaced = true;
+                    }
+                }
+            }
+            finally
+            {
+                if (scopes is not null)
+                {
+                    foreach (var scope in scopes)
+                    {
+                        scope.Dispose();
+                    }
                 }
             }
 
@@ -215,17 +240,19 @@ internal sealed class PassManager : IPassManager
             private readonly IAnalyzerManager _analyzerManager;
             private readonly IReadOnlyList<IPass> _passes;
             private readonly int _startPassIndex;
+            private readonly ProfileScope[]? _scopes;
 
             private BaseFunction _function;
             private IEGraph? _eGraph;
 
-            public Runner(CompileSession compileSession, BaseFunction function, IReadOnlyList<IPass> passes, int startPassIndex)
+            public Runner(CompileSession compileSession, BaseFunction function, IReadOnlyList<IPass> passes, int startPassIndex, ProfileScope[]? scopes)
             {
                 _analyzerManager = compileSession.GetRequiredService<IAnalyzerManager>();
                 _compileSession = compileSession;
                 _function = function;
                 _passes = passes;
                 _startPassIndex = startPassIndex;
+                _scopes = scopes;
             }
 
             public async Task<BaseFunction> RunAsync()
@@ -233,35 +260,82 @@ internal sealed class PassManager : IPassManager
                 for (int i = 0; i < _passes.Count; i++)
                 {
                     var pass = _passes[i];
-                    var context = CreateRunPassContext(pass, _startPassIndex + i);
-                    switch (pass)
-                    {
-                        case FunctionPass p:
-                            _function = await p.RunAsync(_function, context);
-                            break;
-                        case PrimFuncPass p:
-                            if (_function is PrimFunction pf)
-                            {
-                                _function = await p.RunAsync(pf, context);
-                            }
+                    var diagnostics = _compileSession.Diagnostics;
+                    diagnostics.Pass = $"{_startPassIndex + i}_{pass.Name}";
+                    diagnostics.Function = _function.Name;
 
-                            break;
-                        case EGraphPass p:
-                            _eGraph = await p.RunAsync(_eGraph!, context);
-                            break;
-                        case EGraphConstructPass p:
-                            _eGraph = await p.RunAsync(_function, context);
-                            break;
-                        case EGraphExtractPass p:
-                            _function = await p.RunAsync(_eGraph!, context);
-                            _eGraph = null;
-                            break;
-                        default:
-                            throw new NotSupportedException($"Unsupported pass type: {pass.GetType().AssemblyQualifiedName}");
+                    // PrimFuncPass skips non PrimFunction, don't report it as an invocation.
+                    var scope = pass is PrimFuncPass && _function is not PrimFunction ? null : _scopes?[i];
+                    var preFunction = _function;
+                    var preEGraphVersion = _eGraph?.Version;
+                    var preRuleChanges = scope?.RuleChanges ?? 0;
+                    if (scope is not null)
+                    {
+                        var profiler = _compileSession.Profiler;
+                        scope.Enter(_function.Name, pass is EGraphPass or EGraphExtractPass ? profiler.MeasureGraph(_eGraph) : profiler.MeasureGraph(_function));
+                    }
+
+                    try
+                    {
+                        var analysisStart = Stopwatch.GetTimestamp();
+                        var context = CreateRunPassContext(pass, _startPassIndex + i);
+                        if (scope is not null && pass.AnalysisTypes.Count != 0)
+                        {
+                            scope.AddTicksCounter("analysis_us", Stopwatch.GetTimestamp() - analysisStart);
+                            scope.AddCounter("analysis_requests", pass.AnalysisTypes.Count);
+                        }
+
+                        await RunPassAsync(pass, context);
+                    }
+                    finally
+                    {
+                        if (scope is not null)
+                        {
+                            var profiler = _compileSession.Profiler;
+
+                            // Functions may be rewritten in place, so object identity only proves a change.
+                            bool? changed = pass switch
+                            {
+                                EGraphPass => _eGraph?.Version != preEGraphVersion,
+                                EGraphConstructPass or EGraphExtractPass => null,
+                                IRulesPass => scope.RuleChanges != preRuleChanges,
+                                _ => !object.ReferenceEquals(preFunction, _function) || scope.RuleChanges != preRuleChanges ? true : null,
+                            };
+                            scope.Exit(changed, pass is EGraphPass or EGraphConstructPass ? profiler.MeasureGraph(_eGraph) : profiler.MeasureGraph(_function));
+                        }
                     }
                 }
 
                 return _function;
+            }
+
+            private async Task RunPassAsync(IPass pass, RunPassContext context)
+            {
+                switch (pass)
+                {
+                    case FunctionPass p:
+                        _function = await p.RunAsync(_function, context);
+                        break;
+                    case PrimFuncPass p:
+                        if (_function is PrimFunction pf)
+                        {
+                            _function = await p.RunAsync(pf, context);
+                        }
+
+                        break;
+                    case EGraphPass p:
+                        _eGraph = await p.RunAsync(_eGraph!, context);
+                        break;
+                    case EGraphConstructPass p:
+                        _eGraph = await p.RunAsync(_function, context);
+                        break;
+                    case EGraphExtractPass p:
+                        _function = await p.RunAsync(_eGraph!, context);
+                        _eGraph = null;
+                        break;
+                    default:
+                        throw new NotSupportedException($"Unsupported pass type: {pass.GetType().AssemblyQualifiedName}");
+                }
             }
 
             private RunPassContext CreateRunPassContext(IPass pass, int index)
@@ -337,7 +411,27 @@ internal sealed class PassManager : IPassManager
         public override async Task<IRModule> RunAsync(IRModule module)
         {
             var context = new RunPassContext { Index = StartPassIndex };
-            return await _modulePass.RunAsync(module, context);
+            var session = ((IPassIntern)_modulePass).CompileSession;
+            session.Diagnostics.Pass = $"{StartPassIndex}_{_modulePass.Name}";
+            session.Diagnostics.Function = null;
+            var profiler = session.Profiler;
+            if (!profiler.IsEnabled)
+            {
+                return await _modulePass.RunAsync(module, context);
+            }
+
+            using var scope = CreatePassScope(profiler, _modulePass, StartPassIndex);
+            scope.Enter(null, profiler.MeasureGraph(module));
+            IRModule? result = null;
+            try
+            {
+                result = await _modulePass.RunAsync(module, context);
+                return result;
+            }
+            finally
+            {
+                scope.Exit(null, profiler.MeasureGraph(result ?? module));
+            }
         }
     }
 }

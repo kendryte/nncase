@@ -315,7 +315,8 @@ internal sealed class TypeInferenceVisitor : ExprVisitor<IRType, Unit>
 
     protected override IRType DispatchVisit(Expr expr)
     {
-        if (IRHelpers.GetRawCheckedType(expr) is null)
+        var rawCheckedType = IRHelpers.GetRawCheckedType(expr);
+        if (rawCheckedType is null)
         {
             try
             {
@@ -325,6 +326,12 @@ internal sealed class TypeInferenceVisitor : ExprVisitor<IRType, Unit>
             {
                 SetCheckedType(expr, e.ReasonType);
             }
+        }
+        else if (rawCheckedType is InvalidType)
+        {
+            // A previous inference attempt may have cached an InvalidType. Re-visiting
+            // that expression must not turn a failed inference into a successful one.
+            IsFullyInferenced = false;
         }
 
         return expr.CheckedType;

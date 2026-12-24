@@ -274,14 +274,19 @@ public static class TypeInference
                 return new InvalidType($"The padding shape {ts_padding.Shape} is not support!");
             }
 
-            var padh = ts_padding[0, 0] + ts_padding[0, 1];
-            var padw = ts_padding[1, 0] + ts_padding[1, 1];
+            // ONNX/PyTorch ceil_mode: the last window has to start inside the input or the leading padding.
+            int PooledSize(int size, int filter, int stride, int padBefore, int padAfter)
+            {
+                var outSize = GetWindowedOutputSize(size + padBefore + padAfter, filter, stride, 1, false, ceilModeV);
+                return ceilModeV && (outSize - 1) * stride >= size + padBefore ? outSize - 1 : outSize;
+            }
+
             outShape[2] = input.Shape[2].IsUnknown
                 ? Dimension.Unknown
-                : GetWindowedOutputSize(input.Shape[2].FixedValue + padh, ts_filter[0], ts_stride[0], 1, false, ceilModeV);
+                : PooledSize(input.Shape[2].FixedValue, ts_filter[0], ts_stride[0], ts_padding[0, 0], ts_padding[0, 1]);
             outShape[3] = input.Shape[3].IsUnknown
                 ? Dimension.Unknown
-                : GetWindowedOutputSize(input.Shape[3].FixedValue + padw, ts_filter[1], ts_stride[1], 1, false, ceilModeV);
+                : PooledSize(input.Shape[3].FixedValue, ts_filter[1], ts_stride[1], ts_padding[1, 0], ts_padding[1, 1]);
 
             return input with { Shape = new Shape(outShape) };
         }

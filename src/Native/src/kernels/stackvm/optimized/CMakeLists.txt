@@ -48,6 +48,7 @@ _TARGET_ARCH_FILES(TARGET kernels
                    #matmul.cpp
                    sigmoid.cpp
                    softmax.cpp
+                   broadcast.cpp
                    unary.cpp
                    where.cpp
                    log_softmax.cpp

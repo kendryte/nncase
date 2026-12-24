@@ -20,8 +20,14 @@
 #include "runtime_module.h"
 #include "runtime_tensor.h"
 #include <gsl/gsl-lite.hpp>
+#include <atomic>
+#include <cstdint>
+#include <chrono>
 #include <istream>
 #include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <set>
 #include <nncase/shape.h>
 #include <nncase/tensor.h>
 #include <nncase/type.h>
@@ -30,6 +36,17 @@
 #include <variant>
 
 BEGIN_NS_NNCASE_RUNTIME
+
+// Private regression hook; not part of the supported runtime API.
+int _nncase_interpreter_executor_deadline_self_test() noexcept;
+int _nncase_pipeline_request_self_test() noexcept;
+int _nncase_interpreter_shutdown_self_test() noexcept;
+int _nncase_interpreter_diagnostics_self_test() noexcept;
+int _nncase_interpreter_observability_self_test() noexcept;
+int _nncase_interpreter_diagnostics_enabled() noexcept;
+void _nncase_expected_error_begin() noexcept;
+void _nncase_expected_error_end() noexcept;
+uint64_t _nncase_expected_error_count() noexcept;
 
 class NNCASE_API options_dict {
   public:
@@ -63,6 +80,18 @@ struct tensor_desc {
 
 class NNCASE_API interpreter {
   public:
+    struct runtime_statistics_snapshot {
+        uint64_t submitted;
+        uint64_t accepted;
+        uint64_t completed;
+        uint64_t busy;
+        uint64_t timed_out;
+        uint64_t cancelled;
+        uint64_t failed;
+        uint64_t in_flight;
+        uint64_t max_in_flight;
+    };
+
     interpreter() noexcept;
     interpreter(interpreter &) = delete;
     interpreter(interpreter &&) = default;
@@ -90,6 +119,7 @@ class NNCASE_API interpreter {
     result<void> output_tensor(size_t index, runtime_tensor tensor) noexcept;
 
     result<void> run() noexcept;
+    runtime_statistics_snapshot runtime_statistics() const noexcept;
 
     /* V2 APIs */
 
@@ -105,6 +135,133 @@ class NNCASE_API interpreter {
     void set_profiling(uint8_t enabled) noexcept;
 
   private:
+    friend int _nncase_interpreter_executor_deadline_self_test() noexcept;
+    friend int _nncase_pipeline_request_self_test() noexcept;
+    friend int _nncase_interpreter_shutdown_self_test() noexcept;
+    friend int _nncase_interpreter_diagnostics_self_test() noexcept;
+    friend int _nncase_interpreter_observability_self_test() noexcept;
+
+    enum class request_state : uint8_t {
+        preprocessing,
+        preprocessing_skipped,
+        kpu_queued,
+        kpu_running,
+        completed,
+        cancelled,
+        timed_out,
+        failed
+    };
+
+    struct request_context {
+        uint64_t id;
+        std::chrono::steady_clock::time_point deadline;
+        request_state state;
+        bool cancel_requested = false;
+
+        result<void> begin_kpu() noexcept;
+        void cancel() noexcept;
+    };
+
+    class pipeline_coordinator {
+      public:
+        explicit pipeline_coordinator(request_context &request) noexcept
+            : request_(request) {}
+
+        result<void> begin_preprocessing(bool external) noexcept;
+        result<void> complete_preprocessing(result<void> stage_result) noexcept;
+        result<void> begin_kpu() noexcept;
+        void complete() noexcept;
+        void fail() noexcept;
+        void cancel() noexcept;
+
+      private:
+        result<void> check_request() noexcept;
+        request_context &request_;
+    };
+
+    struct movable_mutex {
+        movable_mutex() noexcept = default;
+        movable_mutex(movable_mutex &&) noexcept {}
+        movable_mutex &operator=(movable_mutex &&) noexcept { return *this; }
+        std::mutex value;
+    };
+
+    class request_executor {
+      public:
+        static constexpr size_t capacity = 4;
+        enum class terminal_state : uint8_t {
+            completed,
+            cancelled,
+            timed_out,
+            failed
+        };
+        result<uint64_t> acquire() noexcept;
+        result<void> wait(uint64_t ticket,
+                          std::chrono::steady_clock::time_point deadline) noexcept;
+        void release(terminal_state terminal = terminal_state::completed,
+                     uint64_t active_us = 0) noexcept;
+        void stop_and_drain() noexcept;
+        result<void> stop_and_drain_until(
+            std::chrono::steady_clock::time_point deadline) noexcept;
+        void resume() noexcept;
+
+        struct diagnostics_snapshot {
+            uint64_t accepted;
+            uint64_t busy;
+            uint64_t timed_out;
+            uint64_t cancelled;
+            uint64_t queue_wait_us;
+            uint64_t active_us;
+        };
+        diagnostics_snapshot diagnostics() const noexcept;
+        runtime_statistics_snapshot runtime_statistics() const noexcept;
+
+      private:
+        enum class lifecycle_state : uint8_t { accepting, stopping };
+        mutable std::mutex mutex_;
+        std::condition_variable condition_;
+        uint64_t next_ticket_ = 0;
+        uint64_t serving_ticket_ = 0;
+        size_t in_flight_ = 0;
+        std::set<uint64_t> cancelled_tickets_;
+        lifecycle_state lifecycle_ = lifecycle_state::accepting;
+        uint64_t accepted_ = 0;
+        uint64_t busy_ = 0;
+        uint64_t timed_out_ = 0;
+        uint64_t cancelled_ = 0;
+        uint64_t queue_wait_us_ = 0;
+        uint64_t active_us_ = 0;
+        uint64_t submitted_total_ = 0;
+        uint64_t accepted_total_ = 0;
+        uint64_t completed_total_ = 0;
+        uint64_t busy_total_ = 0;
+        uint64_t timed_out_total_ = 0;
+        uint64_t cancelled_total_ = 0;
+        uint64_t failed_total_ = 0;
+        size_t max_in_flight_ = 0;
+    };
+
+    struct request_scope {
+        interpreter *owner;
+        std::chrono::steady_clock::time_point active_begin;
+        request_executor::terminal_state terminal =
+            request_executor::terminal_state::failed;
+        ~request_scope() {
+            if (owner) {
+                const auto active_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - active_begin).count());
+                owner->executor_.release(terminal, active_us);
+            }
+        }
+    };
+
+    static constexpr std::chrono::milliseconds request_deadline{30000};
+
+    result<void> load_model_core(gsl::span<const gsl::byte> buffer,
+                                 bool copy_buffer) noexcept;
+    result<void> load_model_core(std::istream &stream) noexcept;
+
     tensor_type input_tensor_type(size_t index) const noexcept;
     tensor_type output_tensor_type(size_t index) const noexcept;
 
@@ -117,6 +274,10 @@ class NNCASE_API interpreter {
     options_dict options_;
     std::vector<runtime_tensor> input_tensors_;
     std::vector<runtime_tensor> output_tensors_;
+    movable_mutex invocation_mutex_;
+    movable_mutex model_update_mutex_;
+    std::atomic<uint64_t> next_request_id_{0};
+    request_executor executor_;
 };
 
 END_NS_NNCASE_RUNTIME

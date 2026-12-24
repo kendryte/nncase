@@ -95,6 +95,11 @@ inline dims_t slice_infer_shape(gsl::span<const size_t> in_shape,
         auto stride = strides[i];
         auto begin_val = begins[i];
         auto end_val = std::min(ends[i], (int64_t)in_shape[i]);
+        if ((stride > 0 && end_val <= begin_val) ||
+            (stride < 0 && end_val >= begin_val)) {
+            new_shape.push_back(0);
+            continue;
+        }
         auto dim = (int)std::ceil(
             ((float)std::abs(end_val - begin_val) / (float)std::abs(stride)));
         new_shape.push_back(dim);

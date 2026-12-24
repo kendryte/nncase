@@ -202,6 +202,15 @@ NNCASE_API result<void> topk(typecode_t typecode, const gsl::byte *input,
                              const int64_t k, const int32_t axis,
                              const bool largest, const bool sorted) noexcept;
 
+NNCASE_API result<void> transpose_nd(datatype_t type, const gsl::byte *src,
+                                     gsl::byte *dest, const dims_t &in_shape,
+                                     const dims_t &perm) noexcept;
+
+NNCASE_API result<void>
+broadcast(typecode_t typecode, const gsl::byte *input, gsl::byte *output,
+          gsl::span<const size_t> input_shape,
+          gsl::span<const size_t> out_shape, kernel_context &context) noexcept;
+
 NNCASE_API result<void> transpose(datatype_t type, const gsl::byte *src,
                                   gsl::byte *dest, const dims_t &in_shape,
                                   const dims_t &perm,

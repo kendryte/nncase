@@ -112,7 +112,7 @@ public static class QuantAlgorithmUtility
         var xInt = AdaptiveRound(quantTensor, qMin, qMax); // SQuant量化
         var xQuant = OrtKI.Clip(xInt, OrtKISharp.Tensor.FromScalar<float>(qMin), OrtKISharp.Tensor.FromScalar<float>(qMax));
         var xDequant = (xQuant - zeroPoint) * delta;
-        var res = Tensor.From<float>(xDequant.ToArray<float>(), inputWeights.Shape);
+        var res = Tensor.From<float>(xDequant.ReadArray<float>(), inputWeights.Shape);
         quantTensor.Dispose();
         xQuant.Dispose();
         xDequant.Dispose();
@@ -158,7 +158,7 @@ public static class QuantAlgorithmUtility
         var batches = roundingNumberShape[0];
         var inputChannel = roundingNumberShape[1];
         var sizePreChannel = roundingNumberShape[2];
-        var roundingErrorSumArr = roundingErrorSum.ToArray<float>();
+        var roundingErrorSumArr = roundingErrorSum.ReadArray<float>();
         var loopSize = (long)batches * inputChannel;
         Parallel.For(0, loopSize, currentIndex =>
         {

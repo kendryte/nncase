@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -157,24 +158,42 @@ internal partial class Quantizer
             }
 
             // 1.0 Get ranges
-            var ranges = await GetRangesAsync(_quantizeOptions.CalibrationDataset);
+            var profiler = CompileProfiler.Current;
+            IDictionary<ENode, ValueRange<float>> ranges;
+            using (profiler?.BeginScope("ptq", "GetRanges"))
+            {
+                ranges = await GetRangesAsync(_quantizeOptions.CalibrationDataset);
+            }
 
             ranges = ranges.ToDictionary(item => item.Key, item => FixUpRange(item.Value));
 
             if (_quantizeOptions.CalibrationMethod is CalibMethod.Kld)
             {
                 // 1.1. Get histograms
-                var histograms = await GetHistogramsAsync(_quantizeOptions.CalibrationDataset, ranges, srcBinSize, dstBinSize);
+                IDictionary<ENode, QuantizeHistogram<float>> histograms;
+                using (profiler?.BeginScope("ptq", "GetHistograms"))
+                {
+                    histograms = await GetHistogramsAsync(_quantizeOptions.CalibrationDataset, ranges, srcBinSize, dstBinSize);
+                }
 
                 // 1.2. Select best ranges
-                ranges = GetOptRanges(histograms, ranges, srcBinSize, dstBinSize, _quantizeOptions.CalibrationMethod);
+                using (profiler?.BeginScope("ptq", "GetOptRanges"))
+                {
+                    ranges = GetOptRanges(histograms, ranges, srcBinSize, dstBinSize, _quantizeOptions.CalibrationMethod);
+                }
 
                 // 1.3. Assign ranges
-                AssignRanges(ranges);
+                using (profiler?.BeginScope("ptq", "AssignRanges"))
+                {
+                    AssignRanges(ranges);
+                }
             }
             else
             { // 2. Assign ranges
-                AssignRanges(ranges);
+                using (profiler?.BeginScope("ptq", "AssignRanges"))
+                {
+                    AssignRanges(ranges);
+                }
             }
 
             // 3. Export quant info
@@ -325,10 +344,27 @@ internal partial class Quantizer
         _graph.Rebuild();
     }
 
+    private static void RecordSample(ProfileScope? profile, long evaluateStart, long aggregateStart, long gcStart, long end)
+    {
+        if (profile is null)
+        {
+            return;
+        }
+
+        profile.AddCounter("samples", 1);
+        profile.AddTicksCounter("evaluate_us", aggregateStart - evaluateStart);
+        profile.AddTicksCounter("aggregate_us", gcStart - aggregateStart);
+        profile.AddTicksCounter("gc_collect_us", end - gcStart);
+    }
+
     private async Task RunForHistogramsAsync(ICalibrationDatasetProvider calibrationDataset, Action<IReadOnlyDictionary<ENode, Tensor>> func)
     {
+        var profile = CompileProfiler.Current?.CurrentScope;
+        var sampleStart = Stopwatch.GetTimestamp();
         await foreach (var sample in calibrationDataset.Samples)
         {
+            var evaluateStart = Stopwatch.GetTimestamp();
+            profile?.AddTicksCounter("sample_read_us", evaluateStart - sampleStart);
             IReadOnlyDictionary<ENode, Tensor> childrenValues;
             using (var dumpScope2 = new DumpScope("ep2"))
             {
@@ -338,20 +374,32 @@ internal partial class Quantizer
             }
 
             // values are children op range values(only two scalars for each value: Min and Max), childrenValues are children op tensor values.
+            var aggregateStart = Stopwatch.GetTimestamp();
             func(childrenValues);
+            var gcStart = Stopwatch.GetTimestamp();
             GC.Collect();
+            sampleStart = Stopwatch.GetTimestamp();
+            RecordSample(profile, evaluateStart, aggregateStart, gcStart, sampleStart);
         }
     }
 
     private async Task RunPassAsync(ICalibrationDatasetProvider calibrationDataset, Action<IReadOnlyDictionary<ENode, Tensor>> func)
     {
+        var profile = CompileProfiler.Current?.CurrentScope;
+        var sampleStart = Stopwatch.GetTimestamp();
         await foreach (var sample in calibrationDataset.Samples)
         {
+            var evaluateStart = Stopwatch.GetTimestamp();
+            profile?.AddTicksCounter("sample_read_us", evaluateStart - sampleStart);
             using var dumpScope = new DumpScope("ep1");
             var evaluator = new CalibrationEvaluator(sample, _rangeOfs);
             var values = evaluator.Evaluate();
+            var aggregateStart = Stopwatch.GetTimestamp();
             func(values);
+            var gcStart = Stopwatch.GetTimestamp();
             GC.Collect();
+            sampleStart = Stopwatch.GetTimestamp();
+            RecordSample(profile, evaluateStart, aggregateStart, gcStart, sampleStart);
         }
     }
 
@@ -516,8 +564,10 @@ internal partial class Quantizer
 
         await RunForHistogramsAsync(calibrationDataset, childrenValues =>
         {
-            foreach (var (key, value) in childrenValues)
+            // Every marker has its own histogram, so the markers are counted in parallel.
+            Parallel.ForEach(childrenValues, pair =>
             {
+                var (key, value) = pair;
                 var r = ranges[key].Max - ranges[key].Min;
                 var srcBinInterval = r / srcBinSize;
 
@@ -531,7 +581,7 @@ internal partial class Quantizer
                     var index = (int)Math.Clamp((float)r_index, 0F, (float)srcBinSize - 1);
                     histogram.SrcBin[index]++;
                 }
-            }
+            });
         });
         return histograms;
     }
@@ -541,8 +591,13 @@ internal partial class Quantizer
         var optRanges = new Dictionary<ENode, ValueRange<float>>(ReferenceEqualityComparer.Instance);
         if (calibrationMethod == CalibMethod.Kld)
         {
-            foreach (KeyValuePair<ENode, QuantizeHistogram<float>> histogram in histograms)
+            // Each marker's search only touches its own histogram, so markers are searched in parallel; the results are
+            // inserted in the original order to keep the e-graph (and the KModel) deterministic.
+            var items = histograms.ToArray();
+            var results = new ValueRange<float>[items.Length];
+            Parallel.For(0, items.Length, index =>
             {
+                var histogram = items[index];
                 histogram.Value.SrcBin = Smooth(histogram.Value.SrcBin);
                 var minKld = float.MaxValue;
                 var r = ranges[histogram.Key].Max - ranges[histogram.Key].Min;
@@ -553,13 +608,10 @@ internal partial class Quantizer
                 // range max first
                 int lowerThreshold = 0;
                 var srcBin = histogram.Value.SrcBin;
+                var workspace = new KldWorkspace();
                 for (int upperThreshold = srcBinSize; upperThreshold >= dstBinSize && upperThreshold >= zeroThreshold; upperThreshold -= dstBinSize)
                 {
-                    GetKldOptRanges(lowerThreshold, upperThreshold, dstBinSize, ref srcBin, ref minKld, ref betterThreshold);
-
-                    // betterThreshold = thresholdWithMinKldWithSmoothSrcBin.Item1;
-                    // minKld = thresholdWithMinKldWithSmoothSrcBin.Item2;
-                    // srcBin = thresholdWithMinKldWithSmoothSrcBin.Item3;
+                    GetKldOptRanges(lowerThreshold, upperThreshold, dstBinSize, ref srcBin, ref minKld, ref betterThreshold, workspace);
                 }
 
                 // range min
@@ -567,16 +619,17 @@ internal partial class Quantizer
                 int upperThreshold2 = betterThreshold.Item2;
                 for (int lowerThreshold2 = 0; lowerThreshold2 <= zeroThreshold && lowerThreshold2 <= upperThreshold2 - dstBinSize; lowerThreshold2 += dstBinSize)
                 {
-                    GetKldOptRanges(lowerThreshold2, upperThreshold2, dstBinSize, ref srcBin, ref minKld, ref betterThreshold);
-
-                    // betterThreshold = thresholdWithMinKldWithSmoothSrcBin.Item1;
-                    // minKld = thresholdWithMinKldWithSmoothSrcBin.Item2;
-                    // srcBin = thresholdWithMinKldWithSmoothSrcBin.Item3;
+                    GetKldOptRanges(lowerThreshold2, upperThreshold2, dstBinSize, ref srcBin, ref minKld, ref betterThreshold, workspace);
                 }
 
                 var optMin = ((betterThreshold.Item1 - 0.5f) * srcBinInterval) + ranges[histogram.Key].Min;
                 var optMax = ((betterThreshold.Item2 + 0.5f) * srcBinInterval) + ranges[histogram.Key].Min;
-                optRanges.Add(histogram.Key, new ValueRange<float>(optMin, optMax));
+                results[index] = new ValueRange<float>(optMin, optMax);
+            });
+
+            for (int i = 0; i < items.Length; i++)
+            {
+                optRanges.Add(items[i].Key, results[i]);
             }
 
             return optRanges;

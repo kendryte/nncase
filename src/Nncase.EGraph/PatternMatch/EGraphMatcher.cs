@@ -269,6 +269,10 @@ public sealed class EGraphMatcher
         {
             return Array.Empty<MatchScope>();
         }
+        else if (pattern.FieldsDependOnCountOnly && !matchScopes.Any(s => s.TryGetMemo(pattern, out _)))
+        {
+            return VisitPruned(matchScopes, pattern, eClasses.ToArray());
+        }
         else
         {
             var newScopes = new List<MatchScope>();
@@ -286,5 +290,55 @@ public sealed class EGraphMatcher
 
             return newScopes;
         }
+    }
+
+    /// <summary>
+    /// Same result as matching every combination of the e-classes' nodes in Cartesian product order, without
+    /// enumerating combinations whose prefix already fails: a depth-first walk over the fields (first field
+    /// slowest, as <see cref="LinqExtensions.CartesianProduct{T}"/>) drops a prefix as soon as it leaves no scope,
+    /// which the per-combination match would also end with (it stops at the first failing field and, without a
+    /// memo for <paramref name="pattern"/>, returns nothing). Field visits never change their input scopes, so the
+    /// walk can share them; each surviving combination is then matched exactly as before (a wide Concat tuple
+    /// made the product of e-class sizes explode, e.g. ToFakeLSTM spent 300 s on densenet121).
+    /// </summary>
+    private IReadOnlyList<MatchScope> VisitPruned(IReadOnlyList<MatchScope> matchScopes, VArgsPattern pattern, IReadOnlyList<EClass> eClasses)
+    {
+        var newScopes = new List<MatchScope>();
+        var chosen = new ENode[eClasses.Count];
+        var probe = eClasses.Select(ec => ec.Nodes[0].Expr).ToArray();
+        if (!pattern.MatchLeaf(probe))
+        {
+            return newScopes;
+        }
+
+        var fields = pattern.Fields.ToArray();
+        var roots = matchScopes.Select(s => s.BeginScope()).ToList();
+
+        void Walk(int index, IReadOnlyList<MatchScope> scopes)
+        {
+            if (index == eClasses.Count)
+            {
+                var scopesOfCombination = Visit(matchScopes, pattern, chosen.ToList());
+                if (scopesOfCombination.Count > 0)
+                {
+                    newScopes.AddRange(scopesOfCombination);
+                }
+
+                return;
+            }
+
+            foreach (var node in eClasses[index].Nodes)
+            {
+                var next = Visit(scopes, fields[index], node);
+                if (next.Count > 0)
+                {
+                    chosen[index] = node;
+                    Walk(index + 1, next);
+                }
+            }
+        }
+
+        Walk(0, roots);
+        return newScopes;
     }
 }

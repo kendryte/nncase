@@ -108,3 +108,63 @@ result<void> kernels::stackvm::optimized::transpose(
         return err(std::errc::not_supported);
     }
 }
+
+namespace {
+// Any-rank contiguous transpose: odometer over the outer output dimensions
+// with an incrementally updated input offset, strided inner loop.
+template <class T>
+void transpose_nd_impl(const T *input, T *output, const dims_t &in_shape,
+                       const dims_t &perm) {
+    const size_t rank = in_shape.size();
+    dims_t in_strides(rank);
+    size_t stride = 1;
+    for (size_t i = rank; i-- > 0;) {
+        in_strides[i] = stride;
+        stride *= in_shape[i];
+    }
+    dims_t out_shape(rank), step(rank);
+    for (size_t i = 0; i < rank; i++) {
+        out_shape[i] = in_shape[perm[i]];
+        step[i] = in_strides[perm[i]];
+    }
+    const size_t inner = out_shape[rank - 1], inner_step = step[rank - 1];
+    const size_t outer = stride / inner;
+    dims_t index(rank, 0);
+    size_t in_off = 0;
+    for (size_t o = 0; o < outer; o++) {
+        const T *src = input + in_off;
+        for (size_t w = 0; w < inner; w++)
+            output[w] = src[w * inner_step];
+        output += inner;
+        for (size_t d = rank - 1; d-- > 0;) {
+            if (++index[d] < out_shape[d]) {
+                in_off += step[d];
+                break;
+            }
+            in_off -= step[d] * (out_shape[d] - 1);
+            index[d] = 0;
+        }
+    }
+}
+
+#define TRANSPOSE_ND_IMPL(size, type)                                          \
+    case size:                                                                 \
+        transpose_nd_impl(reinterpret_cast<const type *>(src),                 \
+                          reinterpret_cast<type *>(dest), in_shape, perm);    \
+        return ok()
+} // namespace
+
+result<void> kernels::stackvm::optimized::transpose_nd(
+    datatype_t type, const gsl::byte *src, gsl::byte *dest,
+    const dims_t &in_shape, const dims_t &perm) noexcept {
+    if (in_shape.empty())
+        return err(std::errc::invalid_argument);
+    switch (runtime::get_bytes(type)) {
+        TRANSPOSE_ND_IMPL(1, uint8_t);
+        TRANSPOSE_ND_IMPL(2, uint16_t);
+        TRANSPOSE_ND_IMPL(4, uint32_t);
+        TRANSPOSE_ND_IMPL(8, uint64_t);
+    default:
+        return err(std::errc::not_supported);
+    }
+}

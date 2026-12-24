@@ -2,6 +2,7 @@
 // Licensed under the Apache license. See LICENSE file in the project root for full license information.
 
 using System;
+using System.IO;
 using Nncase.IR;
 using Nncase.IR.Math;
 using Nncase.IR.NN;
@@ -43,7 +44,27 @@ namespace Nncase.Importer
             var input = GetInputExpr(op, 0);
             var axis = GetIntAttribute(op, "axis", -1);
             var p = GetIntAttribute(op, "p", 2);
-            return F.NN.LpNormalization(input, axis, p);
+            if (p is not 1 and not 2)
+            {
+                throw new NotSupportedException($"LpNormalization p {p} is not supported; only p=1 and p=2 are defined by ONNX");
+            }
+
+            if (input.CheckedShape.IsRanked)
+            {
+                var rank = input.CheckedShape.Rank;
+                if (axis < -rank || axis >= rank)
+                {
+                    throw new InvalidDataException($"LpNormalization axis {axis} is out of range for input rank {rank}");
+                }
+
+                axis = axis < 0 ? axis + rank : axis;
+            }
+
+            var zero = F.Tensors.Cast(0, input.CheckedDataType);
+            var norm = p == 1
+                ? F.Tensors.ReduceSum(F.Math.Abs(input), new[] { axis }, zero, true)
+                : F.Math.Sqrt(F.Tensors.ReduceSum(F.Math.Square(input), new[] { axis }, zero, true));
+            return F.Tensors.Where(F.Math.Equal(norm, zero), zero, F.Math.Div(input, norm));
         }
 
         private Expr VisitLRN(in NodeProto op)

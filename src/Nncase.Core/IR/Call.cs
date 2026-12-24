@@ -107,6 +107,11 @@ public sealed class Call : Expr, IParameterList<Expr>
             call.Metadata.OutputNames = metadata.OutputNames;
         }
 
+        if (metadata?.Range != null)
+        {
+            call.Metadata.Range = metadata.Range;
+        }
+
         return call;
     }
 }

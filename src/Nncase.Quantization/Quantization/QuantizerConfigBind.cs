@@ -61,8 +61,12 @@ internal partial class QuantizerConfigBind
                 // if (!_rangeOfs.Contains(_rangeOfMarker.Children[1].Nodes[0]))
                 _rangeOfs.Add(rangeOfMarker.Children[1].Nodes[0]);
 
-                // if (!_childrenOfRangeOfs.Contains(_rangeOfMarker.Children[0].Nodes[0]))
-                _childrenOfRangeOfs.Add(rangeOfMarker.Children[0].Nodes[0]);
+                // A node can sit under several RangeOf markers; binding keys its result by node, so list it once
+                // (K230 use_mix_quant failed with a duplicate key).
+                if (!_childrenOfRangeOfs.Contains(rangeOfMarker.Children[0].Nodes[0]))
+                {
+                    _childrenOfRangeOfs.Add(rangeOfMarker.Children[0].Nodes[0]);
+                }
             }
         }
     }

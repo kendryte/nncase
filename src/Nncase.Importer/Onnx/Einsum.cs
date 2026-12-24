@@ -21,9 +21,14 @@ namespace Nncase.Importer
             }
 
             var inTerm1 = equation.Split(',')[0];
-            var remains = equation.Split(',')[1];
-            var inTerm2 = remains.Substring(0, remains.IndexOf('-', System.StringComparison.Ordinal));
-            var outTerm = remains.Split('>')[1];
+            var arrow = equation.IndexOf("->", System.StringComparison.Ordinal);
+            if (arrow < 0)
+            {
+                throw new InvalidOperationException("Einsum equations without explicit output are not supported");
+            }
+
+            var inTerm2 = equation[(equation.IndexOf(',', System.StringComparison.Ordinal) + 1)..arrow];
+            var outTerm = equation[(arrow + 2)..];
             var (lhs, rhs) = GetInputExprs(op, 0, 1);
 
             // i,j->ij

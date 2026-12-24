@@ -16,6 +16,7 @@
 #include <fstream>
 #include <hostfxr.h>
 #include <nethost.h>
+#include <mutex>
 #include <nncase/compiler.h>
 #include <nncase/runtime/dbg.h>
 #include <nncase/runtime/error.h>
@@ -274,15 +275,22 @@ load_compiler_c_api_initializer(const char *root_assembly_path) {
 }
 
 nncase_api_mt_t g_nncase_api_mt;
+std::mutex compiler_initialization_mutex;
+bool compiler_initialized = false;
 } // namespace
 
 nncase_api_mt_t *nncase_clr_api() { return &g_nncase_api_mt; }
 
 int nncase_clr_initialize(const char *root_assembly_path) {
-    if (!g_nncase_api_mt.handle_free) {
-        auto init = load_compiler_c_api_initializer(root_assembly_path);
-        init(&g_nncase_api_mt);
+    std::lock_guard<std::mutex> lock(compiler_initialization_mutex);
+    if (!compiler_initialized) {
+        if (!g_nncase_api_mt.handle_free) {
+            auto init = load_compiler_c_api_initializer(root_assembly_path);
+            init(&g_nncase_api_mt);
+        }
         g_nncase_api_mt.compiler_initialize();
+        nncase::clr::check_last_error();
+        compiler_initialized = true;
         // SetUnhandledExceptionFilter(MyUnhandledExceptionFilter);
     }
 
@@ -290,6 +298,8 @@ int nncase_clr_initialize(const char *root_assembly_path) {
 }
 
 int nncase_clr_uninitialize() {
+    std::lock_guard<std::mutex> lock(compiler_initialization_mutex);
     g_nncase_api_mt = {};
+    compiler_initialized = false;
     return 0;
 }

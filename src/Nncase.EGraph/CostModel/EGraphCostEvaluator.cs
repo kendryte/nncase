@@ -18,6 +18,14 @@ internal sealed class EGraphCostEvaluator
     private readonly Dictionary<ENode, Cost> _costs = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<EClass, Cost> _eclassCosts = new();
     private readonly HashSet<EClass> _allEclasses = new();
+
+    // E-classes children first, so that one sweep makes most costs available; the fixed point does not depend on
+    // the visiting order, only how many sweeps reach it (it took up to ~1400 sweeps in hash set order).
+    private readonly List<EClass> _eclassesInPostOrder = new();
+
+    // Op costs per (call e-node, target e-node): they only depend on the op, the return type and the argument
+    // types, which do not change during the evaluation, so every sweep would recompute the same value.
+    private readonly Dictionary<ENode, Dictionary<ENode, Cost?>> _opCosts = new(ReferenceEqualityComparer.Instance);
     private readonly IBaseFuncCostEvaluator? _baseFuncCostEvaluator;
     private readonly bool _accumulate;
     private bool _changed;
@@ -35,6 +43,7 @@ internal sealed class EGraphCostEvaluator
         while (true)
         {
             _changed = false;
+            Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddCounter("extract_cost_iterations", 1);
             TryEvaluateAll();
             if (!_changed)
             {
@@ -62,12 +71,14 @@ internal sealed class EGraphCostEvaluator
                     PopulateAllEclasses(child);
                 }
             }
+
+            _eclassesInPostOrder.Add(eClass);
         }
     }
 
     private void TryEvaluateAll()
     {
-        foreach (var eclass in _allEclasses)
+        foreach (var eclass in _eclassesInPostOrder)
         {
             Visit(eclass);
         }
@@ -163,8 +174,19 @@ internal sealed class EGraphCostEvaluator
                 Cost? newCost;
                 if (targetEnode.Expr is Op op)
                 {
-                    var context = new EGraphOpCostEvaluateContext(returnType, enode.Children.Skip(1).Select(x => x.CheckedType).ToArray(), enode.Children.Skip(1).ToArray());
-                    newCost = CompilerServices.EvaluateOpCost(op, context);
+                    if (!_opCosts.TryGetValue(enode, out var targetCosts))
+                    {
+                        targetCosts = new(ReferenceEqualityComparer.Instance);
+                        _opCosts.Add(enode, targetCosts);
+                    }
+
+                    if (!targetCosts.TryGetValue(targetEnode, out newCost))
+                    {
+                        var context = new EGraphOpCostEvaluateContext(returnType, enode.Children.Skip(1).Select(x => x.CheckedType).ToArray(), enode.Children.Skip(1).ToArray());
+                        Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddCounter("extract_op_cost_evals", 1);
+                        newCost = CompilerServices.EvaluateOpCost(op, context);
+                        targetCosts.Add(targetEnode, newCost);
+                    }
                 }
                 else
                 {

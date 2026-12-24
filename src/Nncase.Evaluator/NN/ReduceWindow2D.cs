@@ -41,7 +41,7 @@ public class ReduceWindow2DEvaluator : IEvaluator<ReduceWindow2D>, ITypeInferenc
 
                 // input feature map quantParam count should be 1 since input feature map quant is by tensor.
                 Trace.Assert(quantParam.Count == 1);
-                var inputFloat = input.ToArray<float>();
+                var inputFloat = input.ReadArray<float>();
                 for (var i = 0; i < inputFloat.Length; i++)
                 {
                     var inputBufQuant = (double)((inputFloat[i] / (double)quantParam[0].Scale) + quantParam[0].ZeroPoint);
@@ -62,6 +62,11 @@ public class ReduceWindow2DEvaluator : IEvaluator<ReduceWindow2D>, ITypeInferenc
         {
             ReduceOp.Mean => OrtKI.AveragePool(input, "NOTSET", ceilMode, countIncludePad, kernelSize, onnxPads, stride),
             ReduceOp.Max => OrtKI.MaxPool(input, "NOTSET", ceilMode, dilation, kernelSize, onnxPads, countIncludePad, stride)[0],
+
+            // Padding is zeros for a sum (global ReduceSum becomes a ReduceWindow2D on K230): the average that counts the
+            // padding times the window size. Evaluating it threw, e.g. in K230 mixed-quant binding (use_mix_quant).
+            ReduceOp.Sum => OrtKI.Mul(OrtKI.AveragePool(input, "NOTSET", ceilMode, 1, kernelSize, onnxPads, stride), (float)(kernelSize[0] * kernelSize[1])),
+            ReduceOp.Min => OrtKI.Neg(OrtKI.MaxPool(OrtKI.Neg(input), "NOTSET", ceilMode, dilation, kernelSize, onnxPads, countIncludePad, stride)[0]),
             _ => throw new ArgumentOutOfRangeException(nameof(r)),
         }).ToValue();
     }

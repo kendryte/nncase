@@ -41,6 +41,18 @@ public sealed partial class OnnxImporter : BaseImporter
 
         foreach (var opSet in _model.OpsetImport)
         {
+            // Merged models (e.g. onnx.compose.merge_models) can repeat a domain; ONNX Runtime accepts
+            // repeats with the same version, so only conflicting versions are an invalid model.
+            if (_opSetMap.TryGetValue(opSet.Domain, out var version))
+            {
+                if (version != opSet.Version)
+                {
+                    throw new InvalidDataException($"ONNX opset_import declares domain '{opSet.Domain}' with conflicting versions {version} and {opSet.Version}.");
+                }
+
+                continue;
+            }
+
             _opSetMap.Add(opSet.Domain, opSet.Version);
         }
 
@@ -76,8 +88,23 @@ public sealed partial class OnnxImporter : BaseImporter
     {
         foreach (var node in _graph.Node)
         {
-            Visit(node);
+            try
+            {
+                Visit(node);
+            }
+            catch (Exception) when (HasUnsupportedOps)
+            {
+                // Nodes fed by an unsupported op see a None input and cannot be converted; keep going so the
+                // import reports UNSUPPORTED_OP with every unsupported op instead of this follow-up failure.
+                foreach (var output in node.Output)
+                {
+                    _outputTensors![output] = None.Default;
+                }
+            }
         }
+
+        CompileSession.Diagnostics.NodeOp = null;
+        CompileSession.Diagnostics.NodeName = null;
     }
 
     /// <inheritdoc/>
@@ -90,6 +117,8 @@ public sealed partial class OnnxImporter : BaseImporter
 
     private void Visit(NodeProto op)
     {
+        CompileSession.Diagnostics.NodeOp = op.OpType;
+        CompileSession.Diagnostics.NodeName = op.Name;
         AddOpInModel(op.OpType);
         var output = op.OpType switch
         {
@@ -143,6 +172,7 @@ public sealed partial class OnnxImporter : BaseImporter
             "HardSwish" => VisitHardSwish(op),
             "Identity" => VisitIdentity(op),
             "InstanceNormalization" => VisitInstanceNormalization(op),
+            "LayerNormalization" => VisitLayerNormalization(op),
             "LpNormalization" => VisitLpNormalization(op),
             "LeakyRelu" => VisitLeakyRelu(op),
             "Less" => VisitCompare(op, CompareOp.LowerThan),
@@ -167,7 +197,7 @@ public sealed partial class OnnxImporter : BaseImporter
 
             "QuantizeLinear" => VisitQuantizeLinear(op),
             "QLinearConv" => VisitQLinearConv(op),
-            "QLinearMatmul" => VisitQLinearMatMul(op),
+            "QLinearMatMul" => VisitQLinearMatMul(op),
             "RandomNormal" => VisitRandomNormal(op),
             "RandomNormalLike" => VisitRandomNormalLike(op),
             "RandomUniform" => VisitRandomUniform(op),
@@ -188,7 +218,7 @@ public sealed partial class OnnxImporter : BaseImporter
 
             "Resize" => VisitResize(op),
             "ReverseSequence" => VisitReverseSequence(op),
-            "Round" => VisitUnary(op, UnaryOp.Round),
+            "Round" => VisitRound(op),
             "ScatterND" => VisitScatterND(op),
             "Selu" => VisitSelu(op),
             "Shape" => VisitShape(op),
@@ -207,6 +237,7 @@ public sealed partial class OnnxImporter : BaseImporter
             "Squeeze" => VisitSqueeze(op),
             "Sub" => VisitBinary(op, BinaryOp.Sub),
             "Sum" => VisitSum(op),
+            "Tan" => VisitTan(op),
             "Tanh" => VisitUnary(op, UnaryOp.Tanh),
             "Tile" => VisitTile(op),
             "Trilu" => VisitTrilu(op),

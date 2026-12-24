@@ -42,7 +42,13 @@ public class Conv2DEvaluator : IEvaluator<Conv2D>, ITypeInferencer<Conv2D>, ICos
             new long[] { kernelShape[2], kernelShape[3] },
             ToOnnxPadFormat(pad),
             stride);
-        var outType = input.ToTensor().ElementType;
+        var outType = input.DataType.ToDataType();
+        if (result.DataType == OrtDataType.Float && outType == DataTypes.Float32)
+        {
+            // Same values as the cast round trip below, without copying the input and the result.
+            return OrtKI.Clip(result, fusedClamp[0], fusedClamp[1]).ToValue();
+        }
+
         return Value.FromTensor(OrtKI.Clip(result.ToTensor().Cast<float>().ToOrtTensor(), fusedClamp[0], fusedClamp[1]).ToTensor().CastTo(outType));
     }
 

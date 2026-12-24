@@ -28,101 +28,36 @@ using namespace nncase::kernels::stackvm;
 using namespace nncase::kernels::stackvm::optimized;
 
 #if __riscv_vector
-#define RVV_LMUL 8
-#define _STR(x) #x
-#define STR(x) _STR(x)
-#define _CONNECT(a, b) a##b
-#define CONNECT(a, b) _CONNECT(a, b)
-#define RVVSETVLI2(evl, avl, elen)                                             \
-    "vsetvli " STR(evl) "," STR(avl) "," STR(elen) "," STR(                    \
-        CONNECT(m, RVV_LMUL)) ";"
-
-static float get_mean(const float *data, int n) {
-    float ret;
-    __asm volatile("mv a0, %[avl];"
-                   "mv a1, %[input_ptr1];" RVVSETVLI2(
-                       t0, a0, e32) "vmv.s.x v0, x0;"
-                                    "XXXXXX%=:;" RVVSETVLI2(
-                                        t0, a0, e32) "vle32.v v8, (a1);"
-                                                     "sub a0,a0, t0;"
-                                                     "slli t1, t0, 2;"
-                                                     "vfredsum.vs v0,v8,v0;"
-
-                                                     "add a1, a1, t1;"
-                                                     "bnez a0, XXXXXX%=;"
-                                                     "vfmv.f.s f0, v0;"
-                                                     "fcvt.s.w f1, %[avl];"
-                                                     "fdiv.s %[ret], f0, f1;"
-
-                   : [ret] "=f"(ret)
-                   : [avl] "r"(n), [input_ptr1] "r"(data)
-                   : "t0", "t1", "a0", "a1", "f0", "f1", "v0", "v8");
-    return ret;
+// Preserve input order in the mean. Scaling before reduction also
+// avoids overflowing the sum when all inputs are large and have the same sign.
+static float get_mean_acc(const float *data, int n) {
+    const float inv = 1.f / float(n);
+    auto sum = vfmv_s_f_f32m1(vundefined_f32m1(), 0.f, 1);
+    for (int i = 0; i < n;) {
+        const size_t vl = vsetvl_e32m4(n - i);
+        auto x = vfmul_vf_f32m4(vle32_v_f32m4(data + i, vl), inv, vl);
+        sum = vfredosum_vs_f32m4_f32m1(sum, x, sum, vl);
+        i += vl;
+    }
+    return vfmv_f_s_f32m1_f32(sum);
 }
 
-static float get_var(const float *data, int n, float mean) {
-    float ret;
-    __asm volatile(
-
-        "mv a0, %[avl];"
-        "mv a1, %[input_ptr1];" RVVSETVLI2(
-            t0, a0, e32) "vmv.s.x v0, x0;"
-
-                         "X1_STRAT%=:;" RVVSETVLI2(
-                             t0, a0, e32) "vle32.v v16, (a1);"
-                                          "sub a0,a0, t0;"
-                                          "slli t1, t0, 2;"
-                                          "vfsub.vf v16, v16, %[mean];"
-                                          "vfmul.vv v16,v16,v16;"
-                                          "vfredsum.vs v0,v16,v0;"
-
-                                          "add a1, a1, t1;"
-                                          "bnez a0, X1_STRAT%=;"
-
-                                          "vfmv.f.s f0, v0;"
-                                          "fcvt.s.w f1, %[avl];"
-                                          "fdiv.s %[ret], f0, f1;"
-
-        : [ret] "=f"(ret)
-        : [avl] "r"(n), [input_ptr1] "r"(data), [mean] "f"(mean)
-        : "t0", "t1", "a0", "a1", "v0", "v8", "v16", "f0", "f1");
-    return ret;
-}
-
-static void layer_norm_update1(const float *data, float *out, int len,
-                               float mean, float var, const float *r1, float e,
-                               const float *b) {
-    float r_sqrt = 1.0f / sqrtf(var + e);
-    __asm volatile(
-        "mv a0, %[avl];"
-        "mv a1, %[input_ptr1];"
-        "mv a2, %[out];"
-        "mv a3, %[scale];"
-        "mv a4, %[b];"
-        "layer_norm_update1%=:;" RVVSETVLI2(
-            t0, a0, e32) "vle32.v v16, (a1);"
-                         "vle32.v v8, (a3);"
-                         "sub a0,a0, t0;"
-                         "slli t1, t0, 2;"
-                         "vfsub.vf v16, v16, %[mean];"
-                         "add a1, a1, t1;"
-                         "vfmul.vf v16, v16, %[r_sqrt];"
-
-                         "add a3, a3, t1;"
-                         "vfmul.vv v16, v8, v16;"
-
-                         "vle32.v v8, (a4);"
-                         "vfadd.vv v16, v16, v8;"
-                         "add a4, a4, t1;"
-
-                         "vse32.v v16, (a2);"
-                         "add a2, a2, t1;"
-                         "bnez a0, layer_norm_update1%=;"
-
-        :
-        : [avl] "r"(len), [input_ptr1] "r"(data), [mean] "f"(mean),
-          [r_sqrt] "f"(r_sqrt), [b] "r"(b), [out] "r"(out), [scale] "r"(r1)
-        : "t0", "t1", "a0", "a1", "a2", "v0", "v16", "a3", "a4", "v8");
+static float get_var_acc(const float *data, int n, float mean) {
+    const size_t vl_max = vsetvlmax_e32m4();
+    const size_t full = (size_t)n - (size_t)n % vl_max;
+    auto acc = vfmv_v_f_f32m4(0.0f, vl_max);
+    for (size_t i = 0; i < full; i += vl_max) {
+        auto v = vfsub_vf_f32m4(vle32_v_f32m4(data + i, vl_max), mean, vl_max);
+        acc = vfmacc_vv_f32m4(acc, v, v, vl_max);
+    }
+    auto sum = vfmv_s_f_f32m1(vundefined_f32m1(), 0.0f, 1);
+    sum = vfredusum_vs_f32m4_f32m1(sum, acc, sum, vl_max);
+    if (full < (size_t)n) {
+        const size_t vl = vsetvl_e32m4(n - full);
+        auto v = vfsub_vf_f32m4(vle32_v_f32m4(data + full, vl), mean, vl);
+        sum = vfredusum_vs_f32m4_f32m1(sum, vfmul_vv_f32m4(v, v, vl), sum, vl);
+    }
+    return vfmv_f_s_f32m1_f32(sum) / (float)n;
 }
 
 result<void> layernorm_impl(const float *input, float *output,
@@ -143,12 +78,20 @@ result<void> layernorm_impl(const float *input, float *output,
         const float *src = input + batch * inner_size;
         float *dest = output + batch * inner_size;
 
-        float mean = get_mean(src, inner_size);
+        float mean = get_mean_acc(src, inner_size);
 
-        float var_data = get_var(src, inner_size, mean);
+        float var_data = get_var_acc(src, inner_size, mean);
 
-        layer_norm_update1(src, dest, inner_size, mean, var_data, scale,
-                           epsilon, bias);
+        const float inv = 1.f / sqrtf(var_data + epsilon);
+        for (int i = 0; i < inner_size;) {
+            const size_t vl = vsetvl_e32m4(inner_size - i);
+            auto x = vfsub_vf_f32m4(vle32_v_f32m4(src + i, vl), mean, vl);
+            x = vfmul_vf_f32m4(x, inv, vl);
+            x = vfmacc_vv_f32m4(vle32_v_f32m4(bias + i, vl), x,
+                                vle32_v_f32m4(scale + i, vl), vl);
+            vse32_v_f32m4(dest + i, x, vl);
+            i += vl;
+        }
     }
     return ok();
 }
@@ -159,6 +102,9 @@ result<void> nncase::kernels::stackvm::optimized::layer_norm(
     gsl::byte *output, const gsl::byte *scale, const gsl::byte *bias,
     gsl::span<const size_t> in_shape, int32_t axis, float epsilon) {
 #if __riscv_vector
+    if (typecode != dt_float32)
+        return reference::layer_norm(typecode, input, output, scale, bias,
+                                     in_shape, axis, epsilon);
     return layernorm_impl(IN_CAST(float, input), OUT_CAST(float, output),
                           IN_CAST(float, scale), IN_CAST(float, bias), in_shape,
                           axis, epsilon);

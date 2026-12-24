@@ -49,7 +49,7 @@ public class PadEvaluator : IEvaluator<Pad>, ITypeInferencer<Pad>, ICostEvaluato
 
                 // input feature map quantParam count should be 1 since input feature map quant is by tensor.
                 Trace.Assert(quantParam.Count == 1);
-                var inputFloat = input.ToArray<float>();
+                var inputFloat = input.ReadArray<float>();
                 for (var i = 0; i < inputFloat.Length; i++)
                 {
                     var inputBufQuant = (double)((inputFloat[i] / (double)quantParam[0].Scale) + quantParam[0].ZeroPoint);

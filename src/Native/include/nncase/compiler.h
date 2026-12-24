@@ -20,6 +20,7 @@
 #include <nncase/compiler_defs.h>
 #include <nncase/runtime/simple_types.h>
 #include <nncase/value.h>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 using nlohmann::json;
@@ -230,6 +231,7 @@ typedef struct {
     clr_object_handle_t (*target_create)(const char *target_name,
                                          size_t target_name_length);
     bool (*target_exists)(const char *target_name, size_t target_name_length);
+    size_t (*get_last_error)(char *buffer, size_t size);
 } nncase_api_mt_t;
 
 NNCASE_API nncase_api_mt_t *nncase_clr_api();
@@ -240,6 +242,20 @@ NNCASE_API int nncase_clr_uninitialize();
 DEFINE_ENUM_BITMASK_OPERATORS(nncase_dump_flags_t)
 
 namespace nncase::clr {
+// Managed entries never throw across the boundary; they leave a formatted diagnostic instead.
+inline void check_last_error() {
+    auto api = nncase_clr_api();
+    if (!api->get_last_error) {
+        return; // managed side predates the error channel
+    }
+    auto size = api->get_last_error(nullptr, 0);
+    if (size) {
+        std::string message(size, '\0');
+        api->get_last_error(message.data(), message.size());
+        throw std::runtime_error(message);
+    }
+}
+
 class clr_object_ptr {
   public:
     constexpr clr_object_ptr(std::nullptr_t = nullptr) noexcept
@@ -348,6 +364,7 @@ class calibration_dataset_provider : public clr_object_base {
                                  array fn_params) {
         obj_ = nncase_clr_api()->calibration_dataset_provider_create(
             dataset.get(), samples_count, fn_params.get());
+        check_last_error();
     }
 };
 
@@ -594,6 +611,7 @@ class target : public clr_object_base {
 
     target(std::string_view name) {
         obj_ = nncase_clr_api()->target_create(name.data(), name.length());
+        check_last_error();
     }
 };
 
@@ -616,8 +634,10 @@ class expr : public clr_object_base {
     using clr_object_base::clr_object_base;
 
     rtvalue evaluate(const array &params, const array &inputs) {
-        return {std::in_place, nncase_clr_api()->expr_evaluate(
-                                   get(), params.get(), inputs.get())};
+        auto value =
+            nncase_clr_api()->expr_evaluate(get(), params.get(), inputs.get());
+        check_last_error();
+        return {std::in_place, value};
     }
 };
 
@@ -659,24 +679,33 @@ class compiler : public clr_object_base {
     using clr_object_base::clr_object_base;
 
     ir_module import_tflite_module(cstream &stream) {
-        return {std::in_place, nncase_clr_api()->compiler_import_tflite_module(
-                                   get(), stream.get())};
+        auto module =
+            nncase_clr_api()->compiler_import_tflite_module(get(), stream.get());
+        check_last_error();
+        return {std::in_place, module};
     }
 
     ir_module import_onnx_module(cstream &stream) {
-        return {std::in_place, nncase_clr_api()->compiler_import_onnx_module(
-                                   get(), stream.get())};
+        auto module =
+            nncase_clr_api()->compiler_import_onnx_module(get(), stream.get());
+        check_last_error();
+        return {std::in_place, module};
     }
 
     ir_module import_ncnn_module(cstream &param_stream, cstream &bin_stream) {
-        return {std::in_place,
-                nncase_clr_api()->compiler_import_ncnn_module(
-                    get(), param_stream.get(), bin_stream.get())};
+        auto module = nncase_clr_api()->compiler_import_ncnn_module(
+            get(), param_stream.get(), bin_stream.get());
+        check_last_error();
+        return {std::in_place, module};
     }
 
-    void compile() { nncase_clr_api()->compiler_compile(obj_.get()); }
+    void compile() {
+        nncase_clr_api()->compiler_compile(obj_.get());
+        check_last_error();
+    }
     void gencode(cstream &stream) {
         nncase_clr_api()->compiler_gencode(obj_.get(), stream.get());
+        check_last_error();
     }
 };
 
@@ -687,6 +716,7 @@ class compile_session : public clr_object_base {
     compile_session(const target &target, const compile_options &options) {
         obj_ = nncase_clr_api()->compile_session_create(target.get(),
                                                         options.get());
+        check_last_error();
     }
 
     clr::compiler compiler() {

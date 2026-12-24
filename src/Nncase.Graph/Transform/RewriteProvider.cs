@@ -21,16 +21,20 @@ internal class RewriteProvider : IRewriteProvider
         IRewriteRule? lastRule = null;
         var post = expr;
         int count = 0;
+        var profile = CompileProfiler.Current?.CurrentScope;
         OnRewriteStart(expr, context, count);
         do
         {
             bool isMutated = false;
             bool isSwitchRule = false;
+            profile?.AddCounter("rewrite_iterations", 1);
             foreach (var rule in rules)
             {
                 var visitor = new DataFlowRewriter(rule, context);
                 var last = post;
+                var ruleStart = profile is null ? 0 : Stopwatch.GetTimestamp();
                 post = visitor.Rewrite(last);
+                profile?.RecordRule(rule.GetType().Name, Stopwatch.GetTimestamp() - ruleStart, visitor.Matches, visitor.Changes);
                 if (visitor.IsMutated)
                 {
                     isMutated = true;
@@ -46,14 +50,24 @@ internal class RewriteProvider : IRewriteProvider
 
             if (isSwitchRule)
             {
+                var inferStart = profile is null ? 0 : Stopwatch.GetTimestamp();
                 var inferSuccess = CompilerServices.InferenceType(post);
+                profile?.AddTicksCounter("infer_type_us", Stopwatch.GetTimestamp() - inferStart);
                 OnRewriteEnd(post, context, count++, lastRule);
                 if (!inferSuccess && DumpScope.Current.IsEnabled(DumpFlags.Rewrite))
                 {
                     DumpScope.Current.DumpIR(post, $"{count}_End_InferFailed", "Rewrite");
                 }
 
-                Trace.Assert(inferSuccess);
+                if (!inferSuccess)
+                {
+                    // Report the first ill-typed node (operands are visited first) instead of failing fast,
+                    // so the failure surfaces as a structured INFER_FAIL diagnostic naming the rule and op.
+                    var origin = ExprCollector.Collect(post).FirstOrDefault(e => e.CheckedType is InvalidType);
+                    var op = origin is Call { Target: Op target } ? target.GetType().Name : origin?.GetType().Name;
+                    var reason = origin?.CheckedType is InvalidType invalid ? invalid.Reason : "unknown";
+                    throw new InvalidOperationException($"InferShape Failed after rule {lastRule?.GetType().Name}: {op}: {reason}");
+                }
             }
 
             if (!isMutated)

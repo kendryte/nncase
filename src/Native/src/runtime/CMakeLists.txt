@@ -1,6 +1,7 @@
 ﻿cmake_minimum_required (VERSION 3.13)
 
 set(SRCS buffer.cpp
+         diagnostic.cpp
 		 datatypes.cpp
 		 error.cpp
 		 host_buffer.cpp
@@ -21,6 +22,10 @@ endif()
 
 if (BUILDING_RUNTIME)
     add_library(runtime OBJECT ${SRCS})
+    if (NNCASE_RTOS_RUNTIME)
+      target_compile_definitions(runtime PRIVATE NNCASE_RTOS_RUNTIME)
+      target_sources(runtime PRIVATE rtos_tls.cpp)
+    endif()
     target_include_directories(runtime PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(runtime PUBLIC gsl::gsl-lite)
     target_link_libraries(runtime PRIVATE kernels)
@@ -34,6 +39,12 @@ if (BUILDING_RUNTIME)
     install(TARGETS runtime EXPORT nncaseruntimeTargets)
 
     add_library(nncaseruntime STATIC dummy.cpp)
+    if (NNCASE_RTOS_RUNTIME)
+      target_link_options(nncaseruntime INTERFACE "LINKER:--wrap=__tls_get_addr"
+        "LINKER:--undefined=__wrap___tls_get_addr" "LINKER:--eh-frame-hdr")
+      install(FILES ${PROJECT_SOURCE_DIR}/toolchains/k230.rtos.link.lds
+        DESTINATION share/nncase/toolchains)
+    endif()
     target_link_libraries(nncaseruntime PRIVATE nncasebase kernels runtime runtime_stackvm)
     target_link_libraries(nncaseruntime PUBLIC gsl::gsl-lite)
     set_target_properties(nncaseruntime PROPERTIES

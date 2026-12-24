@@ -40,7 +40,7 @@ public class BatchToSpaceEvaluator : IEvaluator<BatchToSpace>, ITypeInferencer<B
 
         var ccat1 = spatial.Concat(blockShape).ToArray();
         var re1 = Tensor.From(ccat1, new[] { ccat1.Length / blockLen, blockLen });
-        var interLeave = OrtKI.Transpose(re1.ToOrtTensor(), new long[] { 1, 0 }).ToArray<int>();
+        var interLeave = OrtKI.Transpose(re1.ToOrtTensor(), new long[] { 1, 0 }).ReadArray<int>();
         var shape1 = new int[] { -1 }.Concat(interLeave).Concat(depth).ToArray();
 
         var g1 = BoostRange(2, (2 * blockLen) + 1, 2);
@@ -57,7 +57,7 @@ public class BatchToSpaceEvaluator : IEvaluator<BatchToSpace>, ITypeInferencer<B
         var x3 = OrtKI.Reshape(tr2, shape2, 0);
 
         var cropTransposed = OrtKI.Transpose(crop, new long[] { 1, 0 });
-        var cropArray = cropTransposed.ToArray<int>();
+        var cropArray = cropTransposed.ReadArray<int>();
         var w = (int)cropTransposed.Shape[1];
         var cropStart = cropArray[..w];
         var cropEnd = cropArray[w..(w + w)];

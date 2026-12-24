@@ -809,6 +809,28 @@ auto identity(T &&, U &&...u) -> last_t<U...> {
     return identity(std::forward<U>(u)...);
 }
 
+// Private regression support. Suppression is thread-local and scoped so that
+// expected negative tests can stay quiet without hiding errors from other
+// requests or normal application paths.
+inline thread_local unsigned expected_error_scope_depth = 0;
+inline thread_local uint64_t expected_error_suppressed_count = 0;
+inline void begin_expected_error_scope() noexcept {
+    ++expected_error_scope_depth;
+}
+inline void end_expected_error_scope() noexcept {
+    if (expected_error_scope_depth)
+        --expected_error_scope_depth;
+}
+inline bool is_expected_error_scope() noexcept {
+    return expected_error_scope_depth != 0;
+}
+inline void record_suppressed_expected_error() noexcept {
+    ++expected_error_suppressed_count;
+}
+inline uint64_t suppressed_expected_error_count() noexcept {
+    return expected_error_suppressed_count;
+}
+
 } // namespace dbg
 
 #ifndef DBG_MACRO_DISABLE
@@ -877,9 +899,13 @@ auto identity(T &&, U &&...u) -> last_t<U...> {
     {                                                                          \
         auto v = (x);                                                          \
         if (!v) {                                                              \
-            dbg::DebugOutput(__FILE__, __LINE__, __func__)                     \
-                .print({DBG_MAP(DBG_STRINGIFY, x)},                            \
-                       {DBG_MAP(DBG_TYPE_NAME, x)}, v);                        \
+            if (dbg::is_expected_error_scope()) {                              \
+                dbg::record_suppressed_expected_error();                       \
+            } else {                                                           \
+                dbg::DebugOutput(__FILE__, __LINE__, __func__)                 \
+                    .print({DBG_MAP(DBG_STRINGIFY, x)},                        \
+                           {DBG_MAP(DBG_TYPE_NAME, x)}, v);                    \
+            }                                                                  \
             return nncase::err(e);                                             \
         }                                                                      \
     }

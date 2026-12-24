@@ -28,9 +28,11 @@ public static class EGraphExtensions
     /// <param name="root">Root eclass.</param>
     /// <param name="basefunc_cost_evaluator">base func cost evaluator.</param>
     /// <param name="constrains">the cp model constrains.</param>
-    public static Expr Extract(this IEGraph eGraph, EClass root, Evaluator.IBaseFuncCostEvaluator? basefunc_cost_evaluator, EGraphExtractConstrains[] constrains)
+    /// <param name="maxDeterministicTime">CP-SAT deterministic time limit in seconds, null for the default.</param>
+    public static Expr Extract(this IEGraph eGraph, EClass root, Evaluator.IBaseFuncCostEvaluator? basefunc_cost_evaluator, EGraphExtractConstrains[] constrains, int? maxDeterministicTime = null)
     {
         // 1. set enode expr with more accuracy type.
+        var typeStart = System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (var eclass in eGraph.Classes)
         {
             foreach (var nodes in eclass.Nodes)
@@ -42,9 +44,13 @@ public static class EGraphExtensions
             }
         }
 
-        // 2. start the cost evaluator
-        var costModel = new CostModel.EGraphCostEvaluator(root.Find(), basefunc_cost_evaluator, false).Evaluate();
+        Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddTicksCounter("extract_type_us", System.Diagnostics.Stopwatch.GetTimestamp() - typeStart);
 
-        return new EGraphExtractor(costModel).Extract(root.Find(), eGraph, constrains);
+        // 2. start the cost evaluator
+        var costStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        var costModel = new CostModel.EGraphCostEvaluator(root.Find(), basefunc_cost_evaluator, false).Evaluate();
+        Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddTicksCounter("extract_cost_us", System.Diagnostics.Stopwatch.GetTimestamp() - costStart);
+
+        return new EGraphExtractor(costModel, maxDeterministicTime).Extract(root.Find(), eGraph, constrains);
     }
 }

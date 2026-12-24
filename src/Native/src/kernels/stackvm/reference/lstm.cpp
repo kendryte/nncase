@@ -69,6 +69,8 @@ result<void> lstm_impl(const T *input, const T *w_xc, const T *w_rc,
             std::reverse(seq_len_loop.begin(), seq_len_loop.end());
         for (uint32_t b = 0; b < in_shape[2]; b++) {
             for (auto &l : seq_len_loop) {
+                const auto state_offset = b * out_shape[3] +
+                                          d * out_shape[2] * out_shape[3];
                 // g = w_xc_x + w_xc_x
                 auto out_mul1 = std::vector<T>(out_shape[3] * 4);
                 auto out_mul2 = std::vector<T>(out_shape[3] * 4);
@@ -132,7 +134,7 @@ result<void> lstm_impl(const T *input, const T *w_xc, const T *w_rc,
 
                 // ct = ct + c_t_it
                 for (size_t o = 0; o < out_shape[3]; o++) {
-                    output_c_tmp[o + d * out_shape[2] * out_shape[3]] =
+                    output_c_tmp[o + state_offset] =
                         T(out_mul1[o + out_shape[3] * 2] +
                           out_mul1[o + out_shape[3] * 0]);
                 }
@@ -145,13 +147,13 @@ result<void> lstm_impl(const T *input, const T *w_xc, const T *w_rc,
 
                 // tanh_ct = tanh(ct_o)
                 for (size_t o = 0; o < out_shape[3]; o++) {
-                    out_mul1[o + out_shape[3] * 3] = tanh(float(
-                        output_c_tmp[o + d * out_shape[2] * out_shape[3]]));
+                    out_mul1[o + out_shape[3] * 3] =
+                        tanh(float(output_c_tmp[o + state_offset]));
                 }
 
                 // ht = ot * tanh_ct
                 for (size_t o = 0; o < out_shape[3]; o++) {
-                    output_h_tmp[o + d * out_shape[2] * out_shape[3]] =
+                    output_h_tmp[o + state_offset] =
                         T(out_mul1[o + out_shape[3] * 3] *
                           out_mul1[o + out_shape[3] * 1]);
                 }
@@ -159,20 +161,20 @@ result<void> lstm_impl(const T *input, const T *w_xc, const T *w_rc,
                                 d * out_shape[2] * out_shape[3] +
                                 l * out_shape[1] * out_shape[2] * out_shape[3],
                             output_h_tmp.get() +
-                                d * out_shape[2] * out_shape[3],
+                                state_offset,
                             sizeof(T) * out_shape[3]);
 
                 if (l == seq_len_loop.back()) {
-                    std::memcpy(output_h + b * out_shape[3] +
-                                    d * out_shape[2] * out_shape[3],
-                                output_h_tmp.get() +
-                                    d * out_shape[2] * out_shape[3],
-                                sizeof(T) * out_shape[3]);
-                    std::memcpy(output_c + b * out_shape[3] +
-                                    d * out_shape[2] * out_shape[3],
-                                output_c_tmp.get() +
-                                    d * out_shape[2] * out_shape[3],
-                                sizeof(T) * out_shape[3]);
+                    if (output_h) {
+                        std::memcpy(output_h + state_offset,
+                                    output_h_tmp.get() + state_offset,
+                                    sizeof(T) * out_shape[3]);
+                    }
+                    if (output_c) {
+                        std::memcpy(output_c + state_offset,
+                                    output_c_tmp.get() + state_offset,
+                                    sizeof(T) * out_shape[3]);
+                    }
                 }
             }
         }

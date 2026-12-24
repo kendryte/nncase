@@ -18,6 +18,7 @@
 #include <iostream>
 #include <nncase/compiler.h>
 #include <nncase/runtime/interpreter.h>
+#include <nncase/runtime/runtime_function.h>
 #include <nncase/runtime/runtime_op_utility.h>
 #include <nncase/version.h>
 #include <pybind11/iostream.h>
@@ -32,7 +33,49 @@ using namespace nncase;
 using namespace nncase::clr;
 using namespace nncase::runtime;
 
-namespace {} // namespace
+namespace {
+runtime_function &loaded_entry(interpreter &interp) {
+    auto entry = interp.entry_function();
+    if (entry.is_err())
+        throw py::value_error("Simulator has no loaded entry function");
+    return *entry.unwrap();
+}
+
+tensor_type checked_tensor(interpreter &interp, bool input, size_t index) {
+    auto &entry = loaded_entry(interp);
+    if (index >= (input ? interp.inputs_size() : interp.outputs_size()))
+        throw py::index_error(input ? "Input index out of range" : "Output index out of range");
+    type value = entry.return_type();
+    if (input) {
+        auto arg = entry.parameter_type(index);
+        if (arg.is_err())
+            throw py::value_error("Cannot read input type");
+        value = arg.unwrap();
+    } else {
+        auto tuple = value.as<tuple_type>();
+        if (tuple.is_ok())
+            value = tuple.unwrap()->fields()[index];
+    }
+    auto tensor = value.as<tensor_type>();
+    if (tensor.is_err())
+        throw py::value_error("Expected a tensor in the model signature");
+    return tensor.unwrap();
+}
+
+void require_static(interpreter &interp, bool input, size_t index, bool descriptor) {
+    (void)checked_tensor(interp, input, index);
+    // Descriptor offsets include all preceding tensors in the same direction.
+    for (size_t i = descriptor ? 0 : index; i <= index; ++i) {
+        auto tensor = checked_tensor(interp, input, i);
+        auto label = std::string(input ? "Input " : "Output ") + std::to_string(i);
+        if (!tensor->shape().is_fixed())
+            throw py::value_error(label + " has a dynamic shape. A fixed shape is required for this query.");
+        if (descriptor && tensor->dtype().as<prim_type_t>().is_err())
+            throw py::value_error(label + " has a non-primitive data type");
+    }
+}
+} // namespace
+
 
 namespace pybind11::detail {
 std::atomic_bool g_python_shutdown = false;
@@ -318,40 +361,60 @@ PYBIND11_MODULE(_nncase, m) {
         .def(py::init())
         .def("load_model",
              [](interpreter &interp, gsl::span<const gsl::byte> buffer) {
-                 interp.load_model(buffer, true).unwrap_or_throw();
+                 nncase::runtime::diagnostic_unwrap_or_throw(interp.load_model(buffer, true));
              })
-        .def_property_readonly("inputs_size", &interpreter::inputs_size)
-        .def_property_readonly("outputs_size", &interpreter::outputs_size)
-        .def("get_input_desc", &interpreter::input_desc)
-        .def("get_output_desc", &interpreter::output_desc)
+        .def_property_readonly("inputs_size", [](interpreter &interp) {
+            loaded_entry(interp);
+            return interp.inputs_size();
+        })
+        .def_property_readonly("outputs_size", [](interpreter &interp) {
+            loaded_entry(interp);
+            return interp.outputs_size();
+        })
+        .def("get_input_desc", [](interpreter &interp, size_t index) {
+            require_static(interp, true, index, true);
+            return interp.input_desc(index);
+        })
+        .def("is_input_shape_fixed", [](interpreter &interp, size_t index) {
+            return checked_tensor(interp, true, index)->shape().is_fixed();
+        })
+        .def("get_output_desc", [](interpreter &interp, size_t index) {
+            require_static(interp, false, index, true);
+            return interp.output_desc(index);
+        })
+        .def("is_output_shape_fixed", [](interpreter &interp, size_t index) {
+            return checked_tensor(interp, false, index)->shape().is_fixed();
+        })
         .def("get_input_shape",
              [](interpreter &interp, size_t index) {
+                 require_static(interp, true, index, false);
                  return to_py_shape(interp.input_shape(index));
              })
         .def("get_output_shape",
              [](interpreter &interp, size_t index) {
+                 require_static(interp, false, index, false);
                  return to_py_shape(interp.output_shape(index));
              })
         .def("get_input_tensor",
              [](interpreter &interp, size_t index) {
-                 return interp.input_tensor(index).unwrap_or_throw();
+                 return nncase::runtime::diagnostic_unwrap_or_throw(interp.input_tensor(index));
              })
         .def("set_input_tensor",
              [](interpreter &interp, size_t index, runtime_tensor tensor) {
-                 return interp.input_tensor(index, tensor).unwrap_or_throw();
+                 return nncase::runtime::diagnostic_unwrap_or_throw(interp.input_tensor(index, tensor));
              })
         .def("get_output_tensor",
              [](interpreter &interp, size_t index) {
-                 return interp.output_tensor(index).unwrap_or_throw();
+                 return nncase::runtime::diagnostic_unwrap_or_throw(interp.output_tensor(index));
              })
         .def("set_output_tensor",
              [](interpreter &interp, size_t index, runtime_tensor tensor) {
-                 return interp.output_tensor(index, tensor).unwrap_or_throw();
+                 return nncase::runtime::diagnostic_unwrap_or_throw(interp.output_tensor(index, tensor));
              })
         .def("set_profiling",
              [](interpreter &interp, uint8_t enabled) {
                  interp.set_profiling(enabled);
              })
         .def("run",
-             [](interpreter &interp) { interp.run().unwrap_or_throw(); });
+             [](interpreter &interp) { nncase::runtime::diagnostic_unwrap_or_throw(interp.run()); });
 }

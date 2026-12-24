@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 #include <nncase/runtime/allocator.h>
+#include <nncase/runtime/diagnostic.h>
 #include <nncase/runtime/host_buffer.h>
 
 using namespace nncase;
@@ -101,13 +102,21 @@ class host_buffer_allocator : public buffer_allocator {
         used_mem += bytes;
 #endif
         auto data = new (std::nothrow) gsl::byte[bytes];
-        if (!data)
+        if (!data) {
+            record_allocation_failure(std::errc::not_enough_memory, "cpu", bytes);
             return err(std::errc::not_enough_memory);
+        }
         auto paddr =
             options.flags & HOST_BUFFER_ALLOCATE_SHARED ? (uintptr_t)data : 0;
-        return ok<buffer_t>(object_t<host_buffer_impl>(
-            std::in_place, data, bytes, [](gsl::byte *p) { delete[] p; }, paddr,
-            *this, host_sync_status_t::valid, true));
+        try {
+            return ok<buffer_t>(object_t<host_buffer_impl>(
+                std::in_place, data, bytes, [](gsl::byte *p) { delete[] p; }, paddr,
+                *this, host_sync_status_t::valid, true));
+        } catch (const std::bad_alloc &) {
+            delete[] data;
+            record_allocation_failure(std::errc::not_enough_memory, "cpu_metadata", sizeof(host_buffer_impl));
+            return err(std::errc::not_enough_memory);
+        }
     }
 
     result<buffer_t>

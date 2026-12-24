@@ -527,7 +527,15 @@ public class SwishEvaluator : IEvaluator<Swish>, ITypeInferencer<Swish>, ICostEv
     public IValue Visit(IEvaluateContext context, Swish swish)
     {
         var input = context.GetOrtArgumentValue(swish, Swish.Input);
-        var beta = context.GetOrtArgumentValue(swish, Swish.Beta);
+        var betaTensor = context.GetArgumentValueAsTensor(swish, Swish.Beta);
+        if (betaTensor.ElementType == DataTypes.Float32 && betaTensor.Length == 1 && betaTensor.ToScalar<float>() == 1f
+            && input.DataType == OrtDataType.Float)
+        {
+            // x * 1 is exact, so skip the multiply.
+            return OrtKI.Mul(OrtKI.Sigmoid(input), input).ToValue();
+        }
+
+        var beta = betaTensor.ToOrtTensor();
         return OrtKI.Mul(OrtKI.Sigmoid(input * beta), input).ToValue();
     }
 

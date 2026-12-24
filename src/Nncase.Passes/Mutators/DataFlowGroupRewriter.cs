@@ -38,7 +38,10 @@ public sealed class DataFlowMergeRewriter
 
                 // todo reduce the mutator and rules dependence.
                 var visitor = mutator_creator(rule, options);
+                var tr = System.Diagnostics.Stopwatch.GetTimestamp();
                 post = visitor.Rewrite(last);
+                Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddTicksCounter("dfm_rewrite_us", System.Diagnostics.Stopwatch.GetTimestamp() - tr);
+                Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddCounter("dfm_visits", 1);
                 if (visitor.IsMutated)
                 {
                     isMutated = true;
@@ -47,7 +50,9 @@ public sealed class DataFlowMergeRewriter
                 }
             }
 
+            var ti = System.Diagnostics.Stopwatch.GetTimestamp();
             var inferSuccess = CompilerServices.InferenceType(post);
+            Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddTicksCounter("dfm_infer_us", System.Diagnostics.Stopwatch.GetTimestamp() - ti);
             if (isMutated && !inferSuccess)
             {
                 if (DumpScope.Current.IsEnabled(DumpFlags.Rewrite))

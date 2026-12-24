@@ -42,9 +42,9 @@ public class Conv2DTransposeEvaluator : IEvaluator<Conv2DTranspose>, ITypeInfere
         var gIC = inputShape[1] / groups;
         var gOC = outputShape[1] / groups;
 
-        var weightsArray = weights.ToArray<float>();
-        var inputsArray = input.ToArray<float>();
-        var biasArray = bias.ToArray<float>();
+        var weightsArray = weights.ReadArray<float>();
+        var inputsArray = input.ReadArray<float>();
+        var biasArray = bias.ReadArray<float>();
         int inputIndex = 0;
         for (int batch = 0; batch < inputShape[0]; batch++)
         {

@@ -140,6 +140,21 @@ public sealed partial class FoldReduceWindow2DPads : IRewriteRule
             return null;
         }
 
+        // Window padding takes no part in max/min and counts as 0 in mean only with count_include_pad, so the
+        // explicit pad value has to be neutral for the reduction.
+        var neutral = pdp.ReduceOp switch
+        {
+            ReduceOp.Max => ext_pad_init <= float.MinValue,
+            ReduceOp.Min => ext_pad_init >= float.MaxValue,
+            ReduceOp.Sum => ext_pad_init == 0,
+            ReduceOp.Mean => ext_pad_init == 0 && countIncludePad is TensorConst { Value: var cip } && cip.ToScalar<bool>(),
+            _ => false,
+        };
+        if (!neutral)
+        {
+            return null;
+        }
+
         var new_pad = padding.Clone();
         new_pad[0, 0] += ext_pad[2, 0];
         new_pad[0, 1] += ext_pad[2, 1];

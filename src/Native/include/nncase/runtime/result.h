@@ -14,6 +14,7 @@
  */
 #pragma once
 #include "../compiler_defs.h"
+#include "diagnostic.h"
 #include <functional>
 #include <string_view>
 #include <system_error>
@@ -226,14 +227,14 @@ template <class T> class NNCASE_NODISCARD result {
         if (is_ok())
             return ok_;
         else
-            throw std::runtime_error(unwrap_err().message());
+            runtime::throw_runtime_error(unwrap_err());
     }
 
     constexpr T &&unwrap_or_throw() && {
         if (is_ok())
             return std::move(ok_);
         else
-            throw std::runtime_error(unwrap_err().message());
+            runtime::throw_runtime_error(unwrap_err());
     }
 
     constexpr std::error_condition &unwrap_err() noexcept {
@@ -247,7 +248,7 @@ template <class T> class NNCASE_NODISCARD result {
         if (is_ok())
             return ok_;
         else {
-            fail_fast(message.data());
+            runtime::fatal_result_error(message.data(), unwrap_err());
         }
     }
 
@@ -255,7 +256,7 @@ template <class T> class NNCASE_NODISCARD result {
         if (is_ok())
             return std::move(ok_);
         else {
-            fail_fast(message.data());
+            runtime::fatal_result_error(message.data(), unwrap_err());
         }
     }
 
@@ -320,7 +321,7 @@ template <> class NNCASE_NODISCARD result<void> {
 
     void unwrap_or_throw() {
         if (is_err())
-            throw std::runtime_error(unwrap_err().message());
+            runtime::throw_runtime_error(unwrap_err());
     }
 
     std::error_condition &unwrap_err() noexcept {
@@ -332,7 +333,7 @@ template <> class NNCASE_NODISCARD result<void> {
 
     void expect(gsl::cstring_span message) noexcept {
         if (is_err())
-            fail_fast(message.data());
+            runtime::fatal_result_error(message.data(), unwrap_err());
     }
 
     template <class Func, class Traits = detail::map_traits<void, Func>>

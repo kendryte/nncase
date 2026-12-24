@@ -18,14 +18,20 @@ public delegate void EGraphExtractConstrains(CpModel model, IReadOnlyDictionary<
 internal class EGraphExtractor
 {
     private readonly EGraphCostModel _costModel;
+    private readonly int? _maxDeterministicTime;
 
-    public EGraphExtractor(EGraphCostModel costModel)
+    // E-nodes the model forbids (assumptions); the greedy hint must not pick them.
+    private readonly HashSet<ENode> _disabled = new(ReferenceEqualityComparer.Instance);
+
+    public EGraphExtractor(EGraphCostModel costModel, int? maxDeterministicTime = null)
     {
         _costModel = costModel;
+        _maxDeterministicTime = maxDeterministicTime;
     }
 
     public Expr Extract(EClass root, IEGraph eGraph, EGraphExtractConstrains[] constrains)
     {
+        var buildStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var cpmodel = new CpModel();
 
         // 0. create bool var for all enode.
@@ -61,13 +67,16 @@ internal class EGraphExtractor
                         if (!visited.ContainsKey(enode))
                         {
                             cpmodel.AddAssumption(vars[enode].Not());
+                            _disabled.Add(enode);
                             visited.Add(enode, true);
                         }
                     }
                 }
             }
 
+            var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             EliminateAllCycles(root, new(), new(), visited, cpmodel, vars);
+            Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddTicksCounter("extract_cycles_us", System.Diagnostics.Stopwatch.GetTimestamp() - cycleStart);
         }
 
         foreach (var constrain in constrains)
@@ -78,39 +87,35 @@ internal class EGraphExtractor
         // 3. add pick weights for all enode.
         cpmodel.Minimize(LinearExpr.WeightedSum(eGraph.Nodes.Select(n => vars[n]), eGraph.Nodes.Select(n => checked((long)_costModel[n].Score))));
 
+        // On by default since board latency and board results confirmed the gains; SOLVE_GREEDY_HINT=0 disables.
+        if (ReadSolverSetting("SOLVE_GREEDY_HINT", 1) == 1)
+        {
+            AddGreedyHint(root, eGraph, cpmodel, vars);
+        }
+
         if (cpmodel.Validate().Any())
         {
             throw new InvalidDataException("the sat model invalid: " + cpmodel.Validate());
         }
 
+        Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddTicksCounter("extract_model_us", System.Diagnostics.Stopwatch.GetTimestamp() - buildStart);
+        Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddCounter("extract_enodes", vars.Count);
         var solver = new CpSolver();
-        int max_time = 120;
-        if (System.Environment.GetEnvironmentVariable("SOLVE_MAX_TIME") is string s_solve_max_time)
-        {
-            try
-            {
-                var solve_max_time = int.Parse(s_solve_max_time);
-                max_time = solve_max_time;
-            }
-            catch (System.Exception)
-            {
-            }
-        }
 
-        int processorCount = Math.Max(System.Environment.ProcessorCount / 2, 1);
-        if (System.Environment.GetEnvironmentVariable("SOLVE_PROCESSOR_COUNT") is string s_solve_processor_count)
-        {
-            try
-            {
-                var solve_processor_count = int.Parse(s_solve_processor_count);
-                processorCount = solve_processor_count;
-            }
-            catch (System.Exception)
-            {
-            }
-        }
+        // A wall-clock limit makes the result depend on machine speed and load: large graphs stop at
+        // whichever feasible solution was reached, so the extracted IR and KModel vary between runs.
+        // Bound the search by CP-SAT deterministic time instead, which with one worker stops at the same
+        // point on every run; the wall-clock limit only remains as a safety net.
+        // SOLVE_MAX_DETERMINISTIC_TIME overrides every extraction; otherwise the pass setting, otherwise 30 s.
+        var max_deterministic_time = ReadSolverSetting("SOLVE_MAX_DETERMINISTIC_TIME", _maxDeterministicTime ?? 30);
+        var max_time = ReadSolverSetting("SOLVE_MAX_TIME", 1200);
 
-        solver.StringParameters = $"max_time_in_seconds:{max_time},num_workers:{processorCount}";
+        // Multi-worker CP-SAT returns whichever equal-cost optimum a worker finds first, so the
+        // extracted IR and KModel vary between runs and machines. Default to one worker for a
+        // deterministic result; SOLVE_PROCESSOR_COUNT > 1 restores parallel (nondeterministic) search.
+        var processorCount = ReadSolverSetting("SOLVE_PROCESSOR_COUNT", 1);
+
+        solver.StringParameters = $"max_time_in_seconds:{max_time},max_deterministic_time:{max_deterministic_time},num_workers:{processorCount}";
 
         var enableDump = DumpScope.Current.IsEnabled(DumpFlags.EGraphCost);
         CpSolverStatus status;
@@ -118,8 +123,19 @@ internal class EGraphExtractor
         {
             using var writer = new StreamWriter(dumpStream);
             var cb = new PrintCostCallBack(vars, _costModel, writer, enableDump);
+            var solveStart = System.Diagnostics.Stopwatch.GetTimestamp();
             status = solver.Solve(cpmodel, cb);
-            writer.WriteLine($"Status : {status}");
+            var profile = CompileProfiler.Current?.CurrentScope;
+            profile?.AddTicksCounter("sat_solve_us", System.Diagnostics.Stopwatch.GetTimestamp() - solveStart);
+            profile?.AddCounter(status == CpSolverStatus.Optimal ? "sat_optimal" : "sat_not_optimal", 1);
+            profile?.AddCounter("sat_deterministic_time_ms", (long)(solver.Response.DeterministicTime * 1000));
+            if (status is CpSolverStatus.Optimal or CpSolverStatus.Feasible)
+            {
+                profile?.AddCounter("sat_objective", (long)solver.ObjectiveValue);
+                profile?.AddCounter("sat_bound", (long)solver.BestObjectiveBound);
+            }
+
+            writer.WriteLine($"Status : {status}, wall time : {solver.WallTime()}, deterministic time : {solver.Response.DeterministicTime}");
             dumpStream.Flush();
         }
 
@@ -128,13 +144,133 @@ internal class EGraphExtractor
             throw new InvalidProgramException("SatExtract Failed!");
         }
 
-        var picks = eGraph.Nodes.ToDictionary(e => e, e => solver.BooleanValue(vars[e]));
-        using (var dumpStream = enableDump ? DumpScope.Current.OpenFile("Costs/Pick.dot") : Stream.Null)
+        if (status == CpSolverStatus.Feasible && solver.Response.DeterministicTime < max_deterministic_time)
         {
+            // Stopped by the wall-clock safety net, not the deterministic limit: the result depends on machine speed.
+            Console.Error.WriteLine($"warning: egraph sat extract stopped at max_time_in_seconds={max_time} before max_deterministic_time={max_deterministic_time} with a feasible but not proven optimal solution; the KModel may be nondeterministic.");
+        }
+
+        var picks = eGraph.Nodes.ToDictionary(e => e, e => solver.BooleanValue(vars[e]));
+
+        // Rendering the whole e-graph is expensive; only do it when it is actually dumped (it used to be written to
+        // Stream.Null, about 1-3 s per extraction on mid-size models).
+        if (enableDump)
+        {
+            using var dumpStream = DumpScope.Current.OpenFile("Costs/Pick.dot");
             EGraphPrinter.DumpEgraphAsDot(eGraph, _costModel, picks, root.Find(), dumpStream);
         }
 
-        return new SatExprBuildVisitor(picks).Visit(root);
+        var rebuildStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        var extracted = new SatExprBuildVisitor(picks).Visit(root);
+        Nncase.Diagnostics.CompileProfiler.Current?.CurrentScope?.AddTicksCounter("extract_rebuild_us", System.Diagnostics.Stopwatch.GetTimestamp() - rebuildStart);
+        return extracted;
+    }
+
+    private static int ReadSolverSetting(string name, int defaultValue)
+    {
+        return System.Environment.GetEnvironmentVariable(name) is string text && int.TryParse(text, out var value) ? value : defaultValue;
+    }
+
+    /// <summary>
+    /// Hint CP-SAT with a greedy extraction: in every e-class the allowed e-node with the smallest tree cost (own cost
+    /// plus the best cost of each child class, iterated to a fixed point), followed from the root. A hint only guides
+    /// the search; it is skipped when the greedy choice does not form an acyclic extraction.
+    /// </summary>
+    private void AddGreedyHint(EClass root, IEGraph eGraph, CpModel cpModel, Dictionary<ENode, BoolVar> vars)
+    {
+        // E-classes as referenced by the children (children first), like the cost evaluator.
+        var classes = new List<EClass>();
+        var seen = new HashSet<EClass>();
+        void Collect(EClass eclass)
+        {
+            if (seen.Add(eclass))
+            {
+                foreach (var enode in eclass.Nodes)
+                {
+                    foreach (var child in enode.Children)
+                    {
+                        Collect(child);
+                    }
+                }
+
+                classes.Add(eclass);
+            }
+        }
+
+        Collect(root);
+        var best = new Dictionary<EClass, (double Cost, ENode Node)>();
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var eclass in classes)
+            {
+                foreach (var enode in eclass.Nodes)
+                {
+                    if (_disabled.Contains(enode))
+                    {
+                        continue;
+                    }
+
+                    // Tree cost in double: scores can be large (soft "forbidden" costs), sums must not overflow.
+                    double cost = (double)_costModel[enode].Score;
+                    foreach (var child in enode.Children)
+                    {
+                        cost += best.TryGetValue(child, out var childBest) ? childBest.Cost : double.PositiveInfinity;
+                    }
+
+                    if (!double.IsPositiveInfinity(cost) && (!best.TryGetValue(eclass, out var current) || cost < current.Cost))
+                    {
+                        best[eclass] = (cost, enode);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        var picked = new HashSet<ENode>(ReferenceEqualityComparer.Instance);
+        var done = new HashSet<EClass>();
+        var onPath = new HashSet<EClass>();
+        bool Pick(EClass eclass)
+        {
+            if (done.Contains(eclass))
+            {
+                return true;
+            }
+
+            if (!onPath.Add(eclass) || !best.TryGetValue(eclass, out var choice))
+            {
+                return false;
+            }
+
+            picked.Add(choice.Node);
+            foreach (var child in choice.Node.Children)
+            {
+                if (!Pick(child))
+                {
+                    return false;
+                }
+            }
+
+            onPath.Remove(eclass);
+            done.Add(eclass);
+            return true;
+        }
+
+        var profile = CompileProfiler.Current?.CurrentScope;
+        if (!Pick(root))
+        {
+            profile?.AddCounter("sat_hint_skipped", 1);
+            return;
+        }
+
+        foreach (var enode in eGraph.Nodes)
+        {
+            cpModel.AddHint(vars[enode], picked.Contains(enode) ? 1 : 0);
+        }
+
+        var hintObjective = picked.Aggregate(UInt128.Zero, (sum, n) => sum + _costModel[n].Score);
+        profile?.AddCounter("sat_hint_objective", hintObjective > long.MaxValue ? long.MaxValue : (long)hintObjective);
     }
 
     private void EliminateAllCycles(EClass root, LinkedList<(EClass Class, ENode Node)> path, Dictionary<EClass, LinkedListNode<(EClass Class, ENode Node)>> pathMemo, Dictionary<ENode, bool> visited, CpModel cpModel, Dictionary<ENode, BoolVar> vars)
@@ -146,6 +282,7 @@ internal class EGraphExtractor
         {
             var (_, node) = path.Last!.Value;
             cpModel.AddAssumption(vars[node].Not());
+            _disabled.Add(node);
 
             // var cycle = new List<BoolVar>();
             // do

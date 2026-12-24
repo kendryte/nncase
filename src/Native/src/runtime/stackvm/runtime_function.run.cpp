@@ -15,6 +15,7 @@
 #include "runtime_function.h"
 #include <nncase/runtime/dbg.h>
 #include <nncase/runtime/interpreter.h>
+#include <nncase/runtime/diagnostic.h>
 #include <nncase/runtime/runtime_op_utility.h>
 #include <nncase/runtime/stackvm/op_profile.h>
 #include <nncase/runtime/type_serializer.h>
@@ -33,33 +34,36 @@ using namespace nncase::runtime::stackvm;
 
 result<void>
 stackvm_runtime_function::run(gsl::span<const gsl::byte> text) noexcept {
-    try_var(profiling,
-            module().interp().options().get_scalar_opt<uint8_t>("profiling"));
-    reader_ = {text};
+    return diagnose("execute", "stackvm.run", 0, [&]() -> result<void> {
+        pc_ = text.begin();
+        try_var(profiling,
+                module().interp().options().get_scalar_opt<uint8_t>("profiling"));
+        reader_ = {text};
 
-    while (!reader_.empty()) {
-        pc_ = reader_.tell();
-        opcode_t opcode = reader_.read<opcode_t>();
-        if (opcode != opcode_t::TENSOR) {
-            op_profile p(opcode, profiling);
-            switch (opcode) {
-#include "ops/control.inl"
-#include "ops/conversion.inl"
-#include "ops/loadstore.inl"
-#include "ops/scalar.inl"
-#include "ops/stack.inl"
-            default:
-                return err(nncase_errc::stackvm_illegal_target);
-                break;
+        while (!reader_.empty()) {
+            pc_ = reader_.tell();
+            opcode_t opcode = reader_.read<opcode_t>();
+            if (opcode != opcode_t::TENSOR) {
+                op_profile p(opcode, profiling);
+                switch (opcode) {
+    #include "ops/control.inl"
+    #include "ops/conversion.inl"
+    #include "ops/loadstore.inl"
+    #include "ops/scalar.inl"
+    #include "ops/stack.inl"
+                default:
+                    return err(nncase_errc::stackvm_illegal_target);
+                    break;
+                }
+            } else {
+                auto tensor_func = reader_.read_unaligned<tensor_function_t>();
+                op_profile p(opcode, tensor_func, profiling);
+                try_(visit(tensor_func, reader_))
             }
-        } else {
-            auto tensor_func = reader_.read_unaligned<tensor_function_t>();
-            op_profile p(opcode, tensor_func, profiling);
-            try_(visit(tensor_func, reader_))
         }
-    }
 
-    return ok();
+        return ok();
+    });
 }
 
 #undef NNCASE_STACKVM_DISPATCH_BEGIN
@@ -70,7 +74,7 @@ uintptr_t stackvm_runtime_function::pc() const noexcept {
 }
 
 result<void> stackvm_runtime_function::pc(uintptr_t value) noexcept {
-    CHECK_WITH_ERR(value >= text_.size_bytes(),
+    CHECK_WITH_ERR(value <= text_.size_bytes(),
                    nncase_errc::stackvm_illegal_target);
     reader_.seek(text_.begin() + value);
     return ok();
