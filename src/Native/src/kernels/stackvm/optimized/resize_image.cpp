@@ -118,8 +118,8 @@ result<void> resize_nearest_neighbor_impl(
                 int64_t in_y = get_nearset_func(iy);
                 if (in_y < 0)
                     in_y = 0;
-                if (in_y >= in_shape[2])
-                    in_y = in_shape[2] - 1;
+                if (in_y >= static_cast<int64_t>(in_shape[2]))
+                    in_y = static_cast<int64_t>(in_shape[2]) - 1;
                 auto *in_row = input_ptr + in_y * in_shape[3];
 
                 for (int ox = 0; ox < out_w; ox++) {
@@ -128,8 +128,8 @@ result<void> resize_nearest_neighbor_impl(
                     int64_t in_x = get_nearset_func(ix);
                     if (in_x < 0)
                         in_x = 0;
-                    if (in_x >= in_shape[3])
-                        in_x = in_shape[3] - 1;
+                    if (in_x >= static_cast<int64_t>(in_shape[3]))
+                        in_x = static_cast<int64_t>(in_shape[3]) - 1;
                     *output_ptr++ = in_row[in_x];
                 }
             }
