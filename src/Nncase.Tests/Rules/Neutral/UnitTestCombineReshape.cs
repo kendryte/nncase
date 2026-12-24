@@ -38,8 +38,16 @@ public class UnitTestCombineReshape : TransformTestBase
     public static readonly TheoryData<int[], int[], int[]> TestCombineReshapeTransposeNegativeData =
     new()
     {
-        { new[] { 1, 77, 1, 64 }, new[] { 2, 1, 3, 0 }, new[] { 77, 64, 1 } },
+        // ambiguous: removing either size-1 axis of [1,1,77,64] gives [1,77,64]
+        { new[] { 1, 77, 1, 64 }, new[] { 0, 2, 1, 3 }, new[] { 1, 77, 64 } },
         { new[] { 1, 77, 12, 64 }, new[] { 1, 0, 2, 3 }, new[] { 1, 77, 768 } },
+    };
+
+    public static readonly TheoryData<int[], int[], int[]> TestCombineReshapeTransposeSqueezePositiveData =
+    new()
+    {
+        // [1,77,64,1] -> [77,64,1] only squeezes axis 0, although the shape has two size-1 axes
+        { new[] { 1, 77, 1, 64 }, new[] { 2, 1, 3, 0 }, new[] { 77, 64, 1 } },
     };
 
     public static IEnumerable<object[]> CombineBinaryReshapePositiveData =>
@@ -225,6 +233,19 @@ public class UnitTestCombineReshape : TransformTestBase
         var input = new Var("input", new TensorType(DataTypes.Float32, inShape));
         var rootPre = Tensors.Reshape(Tensors.Transpose(input, perm), newshape);
         TestNotMatch<CombineReshapeTranspose>(rootPre);
+    }
+
+    [Theory]
+    [MemberData(nameof(TestCombineReshapeTransposeSqueezePositiveData))]
+    public void TestCombineReshapeTransposeSqueezePositive(int[] inShape, int[] perm, int[] newshape)
+    {
+        var input = new Var("input", new TensorType(DataTypes.Float32, inShape));
+        var feed_dict = new Dictionary<Var, IValue>
+        {
+            { input, Random.Normal(DataTypes.Float32, 0, 1, 0, inShape).Evaluate() },
+        };
+        var rootPre = Tensors.Reshape(Tensors.Transpose(input, perm), newshape);
+        TestMatched<CombineReshapeTranspose>(rootPre, feed_dict);
     }
 
     private sealed class CombineReshapeTransposePostiveData : TheoryData<int[], int[], int[]>

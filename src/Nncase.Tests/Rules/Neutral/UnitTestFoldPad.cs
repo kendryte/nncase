@@ -120,4 +120,31 @@ public class UnitTestFoldPad : TransformTestBase
         var rootPre = NN.Pad(NN.Pad(a, pads1, PadMode.Constant, padValue1), pads2, PadMode.Constant, padValue2);
         TestNotMatch<FoldTwoPads>(rootPre);
     }
+
+    [Theory]
+    [InlineData(ReduceOp.Max, float.MinValue, false)]
+    [InlineData(ReduceOp.Mean, 0.0f, true)]
+    public void TestFoldReduceWindow2DPadsPositive(ReduceOp reduceOp, float padValue, bool countIncludePad)
+    {
+        var a = Random.Normal(DataTypes.Float32, 0, 1, 0, new[] { 1, 4, 8, 8 });
+        var rootPre = MakeReduceWindow2DPads(a, reduceOp, padValue, countIncludePad);
+        TestMatched<FoldReduceWindow2DPads>(rootPre);
+    }
+
+    [Theory]
+    [InlineData(ReduceOp.Max, 0.0f, false)] // a padded 0 is the max of a window of negative values
+    [InlineData(ReduceOp.Mean, 0.0f, false)] // the padded 0 counts in the mean, the window padding does not
+    [InlineData(ReduceOp.Mean, 1.0f, true)]
+    public void TestFoldReduceWindow2DPadsNegative(ReduceOp reduceOp, float padValue, bool countIncludePad)
+    {
+        var a = Random.Normal(DataTypes.Float32, 0, 1, 0, new[] { 1, 4, 8, 8 });
+        var rootPre = MakeReduceWindow2DPads(a, reduceOp, padValue, countIncludePad);
+        TestNotMatch<FoldReduceWindow2DPads>(rootPre);
+    }
+
+    private static IR.Expr MakeReduceWindow2DPads(IR.Expr input, ReduceOp reduceOp, float padValue, bool countIncludePad)
+    {
+        var pad = NN.Pad(input, new[,] { { 0, 0 }, { 0, 0 }, { 1, 1 }, { 1, 1 } }, PadMode.Constant, padValue);
+        return NN.ReduceWindow2D(reduceOp, pad, 0.0f, new[] { 3, 3 }, new[] { 1, 1 }, new[,] { { 0, 0 }, { 0, 0 } }, new[] { 1, 1 }, false, countIncludePad);
+    }
 }

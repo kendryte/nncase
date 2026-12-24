@@ -913,7 +913,7 @@ public sealed class ReduceWindow2DPadsCase : IRewriteCase
                     { 0, 1 },
                 },
                 PadMode.Constant,
-                0.0f); // f32[1,96,57,57]
+                float.MinValue); // f32[1,96,57,57], neutral for max
             var v2 = ReduceWindow2D(
                 ReduceOp.Max,
                 v1,
