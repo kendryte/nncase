@@ -35,6 +35,51 @@ void count_expected_check_failure() noexcept {
     if (dbg::is_expected_error_scope())
         dbg::record_suppressed_expected_error();
 }
+
+// Checks a bound tensor against its declared type. Unknown dimensions (dynamic
+// inputs, ncnn models) accept any extent, so only fixed dimensions are
+// compared and the buffer is checked against the bound shape.
+result<void> check_bound_tensor(const tensor_type &type,
+                                const runtime_tensor &tensor,
+                                size_t index) noexcept {
+    CHECK_WITH_ERR(!tensor.empty(), std::errc::invalid_argument);
+    try_var(dtype, type->dtype().as<prim_type_t>());
+    if (tensor.datatype() != dtype->typecode()) {
+        count_expected_check_failure();
+        record_datatype_failure(std::errc::invalid_argument, index,
+                                dtype->typecode(), tensor.datatype());
+        return err(std::errc::invalid_argument);
+    }
+
+    auto &shape = type->shape();
+    const auto &actual = tensor.shape();
+    if (shape.is_ranked()) {
+        auto matched = actual.size() == *shape.rank();
+        for (size_t i = 0; matched && i < actual.size(); i++) {
+            matched = !shape[i].is_fixed() ||
+                      (size_t)shape[i].fixed_value() == actual[i];
+        }
+        if (!matched) {
+            // Unknown dimensions are reported as 0.
+            dims_t expected;
+            for (auto &dim : shape) {
+                expected.push_back(dim.is_fixed() ? (size_t)dim.fixed_value()
+                                                  : 0);
+            }
+            count_expected_check_failure();
+            record_shape_failure(std::errc::invalid_argument, index,
+                                 expected.data(), expected.size(),
+                                 actual.data(), actual.size());
+            return err(std::errc::invalid_argument);
+        }
+    }
+
+    CHECK_WITH_ERR(tensor.strides().size() == actual.size() &&
+                       tensor.impl()->buffer().size_bytes() >=
+                           get_bytes(dtype, actual),
+                   std::errc::invalid_argument);
+    return ok();
+}
 } // namespace
 
 #ifndef NNCASE_RUNTIME_EXECUTOR_DIAGNOSTICS
@@ -791,22 +836,7 @@ result<void> interpreter::input_tensor(size_t index,
             record_constraint_failure(std::errc::result_out_of_range, "OUT_OF_BOUNDS", "The input tensor index is outside the model's range.", -1, expected, actual);
             return err(std::errc::result_out_of_range);
         }
-        CHECK_WITH_ERR(!tensor.empty(), std::errc::invalid_argument);
-        auto desc = input_desc(index);
-        if (tensor.datatype() != desc.datatype) {
-            count_expected_check_failure();
-            record_datatype_failure(std::errc::invalid_argument, index, desc.datatype, tensor.datatype());
-            return err(std::errc::invalid_argument);
-        }
-        auto expected_shape = input_shape(index);
-        if (tensor.shape() != gsl::span(expected_shape)) {
-            count_expected_check_failure();
-            record_shape_failure(std::errc::invalid_argument, index, expected_shape.data(), expected_shape.size(), tensor.shape().data(), tensor.shape().size());
-            return err(std::errc::invalid_argument);
-        }
-        CHECK_WITH_ERR(tensor.strides().size() == tensor.shape().size() &&
-                           tensor.impl()->buffer().size_bytes() >= desc.size,
-                       std::errc::invalid_argument);
+        try_(check_bound_tensor(input_tensor_type(index), tensor, index));
         if (input_tensors_.empty()) {
             input_tensors_.resize(inputs_size());
         }
@@ -853,22 +883,7 @@ result<void> interpreter::output_tensor(size_t index,
             record_constraint_failure(std::errc::result_out_of_range, "OUT_OF_BOUNDS", "The output tensor index is outside the model's range.", -1, expected, actual);
             return err(std::errc::result_out_of_range);
         }
-        CHECK_WITH_ERR(!tensor.empty(), std::errc::invalid_argument);
-        auto desc = output_desc(index);
-        if (tensor.datatype() != desc.datatype) {
-            count_expected_check_failure();
-            record_datatype_failure(std::errc::invalid_argument, index, desc.datatype, tensor.datatype());
-            return err(std::errc::invalid_argument);
-        }
-        auto expected_shape = output_shape(index);
-        if (tensor.shape() != gsl::span(expected_shape)) {
-            count_expected_check_failure();
-            record_shape_failure(std::errc::invalid_argument, index, expected_shape.data(), expected_shape.size(), tensor.shape().data(), tensor.shape().size());
-            return err(std::errc::invalid_argument);
-        }
-        CHECK_WITH_ERR(tensor.strides().size() == tensor.shape().size() &&
-                           tensor.impl()->buffer().size_bytes() >= desc.size,
-                       std::errc::invalid_argument);
+        try_(check_bound_tensor(output_tensor_type(index), tensor, index));
         if (output_tensors_.empty()) {
             output_tensors_.resize(outputs_size());
         }
@@ -936,22 +951,7 @@ result<void> interpreter::run() noexcept {
                 return err(std::errc::invalid_argument);
             }
             auto &in = input_tensors_[i];
-            CHECK_WITH_ERR(!in.empty(), std::errc::invalid_argument);
-            auto desc = input_desc(i);
-            if (in.datatype() != desc.datatype) {
-                count_expected_check_failure();
-                record_datatype_failure(std::errc::invalid_argument, i, desc.datatype, in.datatype());
-                return err(std::errc::invalid_argument);
-            }
-            auto expected_shape = input_shape(i);
-            if (in.shape() != gsl::span(expected_shape)) {
-                count_expected_check_failure();
-                record_shape_failure(std::errc::invalid_argument, i, expected_shape.data(), expected_shape.size(), in.shape().data(), in.shape().size());
-                return err(std::errc::invalid_argument);
-            }
-            CHECK_WITH_ERR(in.strides().size() == in.shape().size() &&
-                               in.impl()->buffer().size_bytes() >= desc.size,
-                           std::errc::invalid_argument);
+            try_(check_bound_tensor(input_tensor_type(i), in, i));
             params[i] = in.impl();
         }
 
@@ -978,22 +978,7 @@ result<void> interpreter::run() noexcept {
                 CHECK_WITH_ERR(i < output_tensors_.size(),
                                std::errc::invalid_argument);
                 auto &out = output_tensors_[i];
-                CHECK_WITH_ERR(!out.empty(), std::errc::invalid_argument);
-                auto desc = output_desc(i);
-                if (out.datatype() != desc.datatype) {
-                    count_expected_check_failure();
-                    record_datatype_failure(std::errc::invalid_argument, i, desc.datatype, out.datatype());
-                    return err(std::errc::invalid_argument);
-                }
-                auto expected_shape = output_shape(i);
-                if (out.shape() != gsl::span(expected_shape)) {
-                    count_expected_check_failure();
-                    record_shape_failure(std::errc::invalid_argument, i, expected_shape.data(), expected_shape.size(), out.shape().data(), out.shape().size());
-                    return err(std::errc::invalid_argument);
-                }
-                CHECK_WITH_ERR(out.strides().size() == out.shape().size() &&
-                                   out.impl()->buffer().size_bytes() >= desc.size,
-                               std::errc::invalid_argument);
+                try_(check_bound_tensor(output_tensor_type(i), out, i));
                 ret_fields[i] = out.impl();
             }
 
