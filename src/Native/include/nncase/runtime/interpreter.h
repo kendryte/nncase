@@ -94,7 +94,9 @@ class NNCASE_API interpreter {
 
     interpreter() noexcept;
     interpreter(interpreter &) = delete;
-    interpreter(interpreter &&) = default;
+    // The request executor, its mutex and condition variable and the request
+    // id counter cannot be moved while requests may be waiting on them.
+    interpreter(interpreter &&) = delete;
 
     [[nodiscard]] result<void> load_model(gsl::span<const gsl::byte> buffer,
                                           bool copy_buffer = false) noexcept;
