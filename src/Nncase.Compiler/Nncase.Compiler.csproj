@@ -7,6 +7,28 @@
         <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     </PropertyGroup>
 
+    <!-- Apply the policy only to the compiler runtimeconfig in opt-in builds. -->
+    <PropertyGroup Condition="'$(NNCASE_DOTNET_ROLL_FORWARD)' == 'Major'">
+        <RollForward>Major</RollForward>
+    </PropertyGroup>
+
+    <Target Name="ValidateNncaseDotnetRollForward" BeforeTargets="PrepareForBuild"
+            Condition="'$(NNCASE_DOTNET_ROLL_FORWARD)' != '' and '$(NNCASE_DOTNET_ROLL_FORWARD)' != 'Major'">
+        <Error Text="NNCASE_DOTNET_ROLL_FORWARD must be unset or set to Major." />
+    </Target>
+
+    <ItemGroup>
+        <!-- Compact the GC heap more aggressively: large models (vgg16, vit_b_16) peaked 30% lower with identical
+             KModels. DOTNET_GCConserveMemory still overrides it. -->
+        <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
+        <!-- Server GC with 4 heaps: GC pauses were ~23% of compile time (deit_small 21 of 91 s); collections now run on
+             4 threads. vgg16 -25%, deit_small -16% compile time, vgg16 peak RSS unchanged. No affinity, so
+             parallel compiles do not pin to the same cores. DOTNET_gcServer / DOTNET_GCHeapCount still override it. -->
+        <RuntimeHostConfigurationOption Include="System.GC.Server" Value="true" />
+        <RuntimeHostConfigurationOption Include="System.GC.HeapCount" Value="4" />
+        <RuntimeHostConfigurationOption Include="System.GC.NoAffinitize" Value="true" />
+    </ItemGroup>
+
     <ItemGroup>
         <PackageReference Include="DryIoc.dll" />
         <PackageReference Include="DryIoc.Microsoft.DependencyInjection" />
