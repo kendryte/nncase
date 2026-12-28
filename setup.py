@@ -60,8 +60,11 @@ def bundle_dotnet(package_dir):
     bundle = package_dir / "_dotnet"
     if bundle.exists():
         shutil.rmtree(bundle)
+    # createdump needs the omitted mscordaccore, and the optional LTTng trace
+    # provider needs liblttng-ust; both would also fail auditwheel.
     debug_files = (
         "*.pdb", "*.dbg", "*.dSYM", "*mscordaccore*", "*mscordbi*",
+        "createdump*", "*coreclrtraceptprovider*",
     )
     ignored = shutil.ignore_patterns(*debug_files) if profile == "slim" else None
     shutil.copytree(root / runtime_path, bundle / runtime_path, ignore=ignored)
