@@ -9,15 +9,15 @@ nncase仅提供Python APIs, 用于在x86_64、amd64平台上编译/推理深度�
 nncase工具链compiler部分包括nncase和KPU插件包
 
 - nncase 和KPU插件包均在[nncase github release](https://github.com/kendryte/nncase/releases)发布。
-- nncase-v2版本依赖dotnet-7.0。
-- `Linux`平台可以直接使用pip进行nncase和KPU插件包在线安装，Ubuntu环境下可使用 `apt`安装 `dotnet`。
+- nncase-v2版本依赖dotnet-7.0。从2.12.0开始，nncase wheel包内置了.NET 7运行时，无需另外安装 `dotnet`；更早的版本仍需安装 `dotnet-sdk-7.0`。
+- `Linux`平台可以直接使用pip进行nncase和KPU插件包在线安装。
 
   ```
   pip install --upgrade pip
   pip install nncase
   pip install nncase-kpu
-  # nncase-2.x need dotnet-7
-  sudo apt-get install -y dotnet-sdk-7.0
+  # nncase < 2.12.0 only: install dotnet-7
+  # sudo apt-get install -y dotnet-sdk-7.0
   ```
 - `Windows`平台仅支持nncase在线安装，nncase-kpu需要在[nncase github release](https://github.com/kendryte/nncase/releases)手动下载安装。
 

@@ -29,7 +29,9 @@ A: Use `sudo gedit /proc/sys/fs/inotify/max_user_instances` to change 128 to a l
 ### 2.3 `RuntimeError: Failed to initialize hostfxr`
 > `RuntimeError: Failed to get hostfxr path.`
 
-A：Need to install dotnet-sdk-7.0. Do not install `dotnet` in `anaconda` virtual environment.
+A：Since 2.12.0 the nncase wheel bundles the .NET runtime and dotnet does not need to be installed; make sure `nncase` and `nncase-kpu` have the same version. The error `Bundled .NET requires an unused CLR` means another .NET runtime is already loaded in the Python process; use nncase in a separate Python process.
+
+Versions before 2.12.0 need dotnet-sdk-7.0. Do not install `dotnet` in `anaconda` virtual environment.
 
 - Linux:
 

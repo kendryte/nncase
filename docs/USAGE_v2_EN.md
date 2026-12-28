@@ -9,15 +9,15 @@
 The nncase toolchain compiler section includes the nncase and KPU plugin wheel packages
 
 - nncase and KPU plugin wheel packages are released at [nncase github release](https://github.com/kendryte/nncase/releases)
-- nncase-v2 depends on dotnet-7.0.
-- User can use `pip` to install nncase and KPU plugin wheel packages under `linux` platform directly, and `apt` to install `dotnet` under Ubuntu environment.
+- nncase-v2 depends on dotnet-7.0. Since 2.12.0 the nncase wheel bundles the .NET 7 runtime, so `dotnet` does not need to be installed separately; earlier versions still need `dotnet-sdk-7.0`.
+- User can use `pip` to install nncase and KPU plugin wheel packages under `linux` platform directly.
 
   ```
   pip install --upgrade pip
   pip install nncase
   pip install nncase-kpu
-  # nncase-2.x need dotnet-7
-  sudo apt-get install -y dotnet-sdk-7.0
+  # nncase < 2.12.0 only: install dotnet-7
+  # sudo apt-get install -y dotnet-sdk-7.0
   ```
 - `Windows` platform support nncase online installation, nncase-kpu need to manually download in [nncase github release](https://github.com/kendryte/nncase/releases) and install.
 
