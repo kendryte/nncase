@@ -201,40 +201,66 @@ struct premain {
 } premain_v;
 
 #endif
-std::basic_string<char_t> get_hostfxr_path_wrapper() {
+std::basic_string<char_t>
+get_hostfxr_path_wrapper(const std::filesystem::path &private_root) {
+    const get_hostfxr_parameters parameters{
+        sizeof(get_hostfxr_parameters), nullptr, private_root.c_str()};
+    const auto *options = private_root.empty() ? nullptr : &parameters;
     size_t path_length;
-    if (get_hostfxr_path(nullptr, &path_length, nullptr) != 0x80008098)
+    if (get_hostfxr_path(nullptr, &path_length, options) != 0x80008098)
         throw std::runtime_error("Failed to get hostfxr path.");
 
     std::basic_string<char_t> hostfxr_path(path_length, '\0');
-    if (get_hostfxr_path(hostfxr_path.data(), &path_length, nullptr))
+    if (get_hostfxr_path(hostfxr_path.data(), &path_length, options))
         throw std::runtime_error("Failed to get hostfxr path.");
+    if (options &&
+        std::filesystem::path(hostfxr_path.c_str())
+                .parent_path().parent_path().parent_path().parent_path() !=
+            private_root)
+        throw std::runtime_error("hostfxr was resolved outside the bundled .NET runtime.");
     return hostfxr_path;
 }
 
 c_api_initialize_fn
 load_compiler_c_api_initializer(const char *root_assembly_path) {
-    auto hostfxr_mod = load_library(get_hostfxr_path_wrapper().c_str());
-
-    hostfxr_handle handle = nullptr;
     std::filesystem::path compiler_path(root_assembly_path);
+    const auto bundle = std::filesystem::absolute(compiler_path)
+                            .parent_path() / "_dotnet";
+    const bool has_bundle = std::filesystem::exists(bundle) ||
+                            std::filesystem::exists(bundle.parent_path() /
+                                                    "_dotnet.json");
+    if (has_bundle && !std::filesystem::is_directory(bundle))
+        throw std::runtime_error("The bundled .NET runtime directory is missing.");
+    const auto private_root = has_bundle ? std::filesystem::canonical(bundle)
+                                         : std::filesystem::path{};
+    auto hostfxr_mod = load_library(get_hostfxr_path_wrapper(private_root).c_str());
+    const hostfxr_initialize_parameters parameters{
+        sizeof(hostfxr_initialize_parameters), nullptr, private_root.c_str()};
+    const auto *options = private_root.empty() ? nullptr : &parameters;
+    hostfxr_handle handle = nullptr;
 
 #ifdef NNCASE_DOTNET_INIT_FOR_CONFIG
     auto hostfxr_initialize =
         (hostfxr_initialize_for_runtime_config_fn)load_symbol(
             hostfxr_mod, "hostfxr_initialize_for_runtime_config");
     auto hr = hostfxr_initialize(
-        compiler_path.replace_extension(".runtimeconfig.json").c_str(), nullptr,
+        compiler_path.replace_extension(".runtimeconfig.json").c_str(), options,
         &handle);
 #else
     const char_t *args[] = {compiler_path.c_str()};
     auto hostfxr_initialize =
         (hostfxr_initialize_for_dotnet_command_line_fn)load_symbol(
             hostfxr_mod, "hostfxr_initialize_for_dotnet_command_line");
-    auto hr = hostfxr_initialize(1, args, nullptr, &handle);
+    auto hr = hostfxr_initialize(1, args, options, &handle);
 #endif
 
     THROW_IF_NOT(handle, "Failed to initialize hostfxr: 0x%x.", hr);
+    if (options && hr != 0) {
+        auto close_host = reinterpret_cast<hostfxr_close_fn>(
+            load_symbol(hostfxr_mod, "hostfxr_close"));
+        close_host(handle);
+        THROW_IF_NOT(false, "Bundled .NET requires an unused CLR: 0x%x.", hr);
+    }
 
     auto hostfxr_get_delegate = (hostfxr_get_runtime_delegate_fn)load_symbol(
         hostfxr_mod, "hostfxr_get_runtime_delegate");

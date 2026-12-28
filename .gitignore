@@ -288,6 +288,7 @@ tests/private
 /tools/stackvm_gen/IsaGen/Properties/launchSettings.json
 /test_results
 install/
+dotnet-bundle/
 CMakeSettings.json
 CMakePresets.json
 CMakeUserPresets.json

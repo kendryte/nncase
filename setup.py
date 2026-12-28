@@ -12,11 +12,66 @@ import io
 import re
 import time
 import subprocess
+import json
+from pathlib import Path
 from git.repo import Repo
 
 NNCASE_CI_RESOURCES = "https://download.kendryte.com/developer/nncase-ci-resources/resources"
 
 # See ref: https://stackoverflow.com/a/51575996
+
+
+def bundle_dotnet(package_dir):
+    profile = os.environ.get("NNCASE_WHEEL_DOTNET", "slim")
+    if profile == "system":
+        return []
+    if profile not in {"full", "slim"}:
+        raise RuntimeError("NNCASE_WHEEL_DOTNET must be slim, full, or system.")
+
+    configured_root = os.environ.get("NNCASE_DOTNET_BUNDLE_ROOT")
+    if configured_root:
+        # Relative to the source tree, so one value works on the host and in
+        # the manylinux build container.
+        root = (Path(__file__).resolve().parent / configured_root).resolve()
+    else:
+        dotnet = shutil.which("dotnet")
+        if not dotnet:
+            raise RuntimeError("The build .NET installation was not found.")
+        root = Path(dotnet).resolve().parent
+
+    runtimeconfig = package_dir / "Nncase.Compiler.runtimeconfig.json"
+    framework = json.loads(runtimeconfig.read_text(encoding="utf-8"))["runtimeOptions"]["framework"]
+    minimum = tuple(map(int, framework["version"].split(".")))
+    framework_root = root / "shared" / framework["name"]
+    versions = [
+        tuple(map(int, path.name.split(".")))
+        for path in framework_root.iterdir()
+        if path.is_dir() and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", path.name)
+    ]
+    compatible = [version for version in versions
+                  if version[:2] == minimum[:2] and version >= minimum]
+    if len(compatible) != 1:
+        raise RuntimeError(
+            f"Expected one matching .NET runtime in {framework_root}, found {compatible}."
+        )
+    version = ".".join(map(str, compatible[0]))
+    runtime_path = Path("shared") / framework["name"] / version
+    host_path = Path("host") / "fxr" / version
+    bundle = package_dir / "_dotnet"
+    if bundle.exists():
+        shutil.rmtree(bundle)
+    debug_files = (
+        "*.pdb", "*.dbg", "*.dSYM", "*mscordaccore*", "*mscordbi*",
+    )
+    ignored = shutil.ignore_patterns(*debug_files) if profile == "slim" else None
+    shutil.copytree(root / runtime_path, bundle / runtime_path, ignore=ignored)
+    shutil.copytree(root / host_path, bundle / host_path)
+    for name in ("LICENSE.txt", "ThirdPartyNotices.txt"):
+        shutil.copy2(root / name, bundle / name)
+    marker = package_dir / "_dotnet.json"
+    marker.write_text(json.dumps({"version": version, "profile": profile}) + "\n",
+                      encoding="utf-8")
+    return [marker, *(path for path in bundle.rglob("*") if path.is_file())]
 
 
 class CMakeExtension(Extension):
@@ -92,6 +147,9 @@ class InstallCMakeLibs(install_lib):
                                           'nncase',
                                           os.path.basename(lib)))
 
+        package_dir = Path(self.build_dir) / 'nncase'
+        private_runtime_files = bundle_dotnet(package_dir)
+
         libs = [os.path.join(root, _lib) for root, _, files in
                 os.walk(bin_dir) for _lib in files if
                 'sharplibs' not in root and
@@ -128,6 +186,9 @@ class InstallCMakeLibs(install_lib):
                                    'nncase',
                                    os.path.basename(lib))
                                    for lib in sharp_libs]
+        data_files += [os.path.join(self.install_dir, "nncase",
+                                   str(path.relative_to(package_dir)))
+                       for path in private_runtime_files]
         self.distribution.data_files = data_files
 
         # Must be forced to run after adding the libs to data_files
