@@ -41,6 +41,8 @@ test-command = [
 PYTHONPATH = "{project}/tests:$PYTHONPATH"
 # numpy >= 2.3 has no manylinux2014 wheels; never build it from source in the test env
 PIP_ONLY_BINARY = "numpy"
+# .NET runtime bundled into the wheel, installed by the CI workflow; relative to setup.py
+NNCASE_DOTNET_BUNDLE_ROOT = "dotnet-bundle"
 
 [tool.cibuildwheel.windows]
 archs = ["AMD64"]

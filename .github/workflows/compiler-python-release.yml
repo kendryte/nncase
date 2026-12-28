@@ -9,6 +9,8 @@ concurrency:
 env:
   # Mirrored sources and packages; every use falls back to the original source when unavailable
   NNCASE_CI_RESOURCES: https://download.kendryte.com/developer/nncase-ci-resources/resources
+  # .NET runtime bundled into the nncase wheels; must match the net7.0 target framework
+  NNCASE_BUNDLED_DOTNET: 7.0.20
 
 jobs:
   build-compiler:
@@ -97,11 +99,42 @@ jobs:
       with:
         python-version: '3.10'
 
+    - name: Install bundled .NET runtime
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          curl -sSfL --retry 3 https://dot.net/v1/dotnet-install.ps1 -o dotnet-install.ps1
+          pwsh -NoProfile -File dotnet-install.ps1 -Runtime dotnet -Version "$NNCASE_BUNDLED_DOTNET" -InstallDir dotnet-bundle -NoPath
+        else
+          curl -sSfL --retry 3 https://dot.net/v1/dotnet-install.sh -o dotnet-install.sh
+          bash dotnet-install.sh --runtime dotnet --version "$NNCASE_BUNDLED_DOTNET" --install-dir dotnet-bundle --no-path
+        fi
+        rm -f dotnet-install.ps1 dotnet-install.sh
+
     - name: Install cibuildwheel
       run: pip install cibuildwheel
     
     - name: Build wheel
       run: python -m cibuildwheel --output-dir wheelhouse
+
+    - name: Verify bundled .NET runtime
+      shell: bash
+      run: |
+        python - <<'EOF'
+        import glob, json, zipfile
+        wheels = glob.glob("wheelhouse/nncase-*.whl")
+        assert wheels, "No nncase wheels were built."
+        for wheel in wheels:
+            with zipfile.ZipFile(wheel) as archive:
+                names = set(archive.namelist())
+                version = json.loads(archive.read("nncase/_dotnet.json"))["version"]
+            fxr = f"nncase/_dotnet/host/fxr/{version}/"
+            framework = f"nncase/_dotnet/shared/Microsoft.NETCore.App/{version}/"
+            assert any(fxr + lib in names for lib in ("hostfxr.dll", "libhostfxr.so", "libhostfxr.dylib")), f"{wheel}: hostfxr is missing"
+            assert any(framework + lib in names for lib in ("coreclr.dll", "libcoreclr.so", "libcoreclr.dylib")), f"{wheel}: CoreCLR is missing"
+            assert {framework + "System.Private.CoreLib.dll", "nncase/_dotnet/LICENSE.txt", "nncase/_dotnet/ThirdPartyNotices.txt"} <= names, f"{wheel}: framework or license files are missing"
+            print(f"{wheel}: bundled .NET {version}")
+        EOF
 
     - name: Upload nncase-python Build Artifact
       uses: actions/upload-artifact@v4
