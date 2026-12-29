@@ -315,45 +315,62 @@ result<void> optimized_safe_softmax(const float *input, float *output,
             // Pass 1: Global Max
             // -----------------------------------------------------------
             float max_val = -std::numeric_limits<float>::infinity();
-            auto v_max_acc = vfmv_v_f_f32m8(max_val, vl_max);
+            auto v_scalar_max = vfmv_s_f_f32m1(vundefined_f32m1(), max_val, 1);
 
             size_t n = axis_dim;
             const float *p = ptr_in_base;
 
-            for (size_t vl; n > 0; n -= vl, p += vl) {
-                vl = vsetvl_e32m8(n);
-                auto v0 = vle32_v_f32m8(p, vl);
-                v_max_acc = vfmax_vv_f32m8(v_max_acc, v0, vl);
+            if (n >= vl_max) {
+                auto v_max_acc = vfmv_v_f_f32m8(max_val, vl_max);
+                for (; n >= vl_max; n -= vl_max, p += vl_max) {
+                    auto v0 = vle32_v_f32m8(p, vl_max);
+                    v_max_acc = vfmax_vv_f32m8(v_max_acc, v0, vl_max);
+                }
+                v_scalar_max = vfredmax_vs_f32m8_f32m1(v_scalar_max, v_max_acc,
+                                                       v_scalar_max, vl_max);
             }
-
-            auto v_scalar_max = vfmv_s_f_f32m1(vundefined_f32m1(), max_val, 1);
-            v_scalar_max = vfredmax_vs_f32m8_f32m1(v_scalar_max, v_max_acc,
-                                                   v_scalar_max, vl_max);
+            if (n > 0) {
+                size_t vl = vsetvl_e32m8(n);
+                auto v0 = vle32_v_f32m8(p, vl);
+                v_scalar_max = vfredmax_vs_f32m8_f32m1(v_scalar_max, v0,
+                                                       v_scalar_max, vl);
+            }
             max_val = vfmv_f_s_f32m1_f32(v_scalar_max);
 
             // -----------------------------------------------------------
             // Pass 2: Exp & Global Sum
             // -----------------------------------------------------------
-            auto v_sum_acc = vfmv_v_f_f32m8(0.0f, vl_max);
+            auto v_scalar_sum = vfmv_s_f_f32m1(vundefined_f32m1(), 0.0f, 1);
 
             n = axis_dim;
             p = ptr_in_base;
             float *pout = ptr_out_base;
 
-            for (size_t vl; n > 0; n -= vl, p += vl, pout += vl) {
-                vl = vsetvl_e32m8(n);
+            if (n >= vl_max) {
+                auto v_sum_acc = vfmv_v_f_f32m8(0.0f, vl_max);
+                for (; n >= vl_max; n -= vl_max, p += vl_max, pout += vl_max) {
+                    auto v0 = vle32_v_f32m8(p, vl_max);
+                    v0 = vfsub_vf_f32m8(v0, max_val, vl_max);
+                    if (beta != 1.0f)
+                        v0 = vfmul_vf_f32m8(v0, beta, vl_max);
+                    v0 = safe_softmax_exp(v0, vl_max);
+                    v_sum_acc = vfadd_vv_f32m8(v_sum_acc, v0, vl_max);
+                    vse32_v_f32m8(pout, v0, vl_max);
+                }
+                v_scalar_sum = vfredusum_vs_f32m8_f32m1(v_scalar_sum, v_sum_acc,
+                                                        v_scalar_sum, vl_max);
+            }
+            if (n > 0) {
+                size_t vl = vsetvl_e32m8(n);
                 auto v0 = vle32_v_f32m8(p, vl);
                 v0 = vfsub_vf_f32m8(v0, max_val, vl);
                 if (beta != 1.0f)
                     v0 = vfmul_vf_f32m8(v0, beta, vl);
                 v0 = safe_softmax_exp(v0, vl);
-                v_sum_acc = vfadd_vv_f32m8(v_sum_acc, v0, vl);
                 vse32_v_f32m8(pout, v0, vl);
+                v_scalar_sum = vfredusum_vs_f32m8_f32m1(v_scalar_sum, v0,
+                                                        v_scalar_sum, vl);
             }
-
-            auto v_scalar_sum = vfmv_s_f_f32m1(vundefined_f32m1(), 0.0f, 1);
-            v_scalar_sum = vfredusum_vs_f32m8_f32m1(v_scalar_sum, v_sum_acc,
-                                                    v_scalar_sum, vl_max);
             float sum_val = vfmv_f_s_f32m1_f32(v_scalar_sum);
 
             // -----------------------------------------------------------
@@ -811,46 +828,63 @@ result<void> optimized_safe_softmax(const __float16_t *input,
             // Pass 1: Global Max
             // -----------------------------------------------------------
             __float16_t max_val = -std::numeric_limits<__float16_t>::infinity();
-            auto v_max_acc = vfmv_v_f_f16m8(max_val, vl_max);
+            auto v_scalar_max = vfmv_s_f_f16m1(vundefined_f16m1(), max_val, 1);
 
             size_t n = axis_dim;
             const __float16_t *p = ptr_in_base;
 
-            for (size_t vl; n > 0; n -= vl, p += vl) {
-                vl = vsetvl_e16m8(n);
-                auto v0 = vle16_v_f16m8(p, vl);
-                v_max_acc = vfmax_vv_f16m8(v_max_acc, v0, vl);
+            if (n >= vl_max) {
+                auto v_max_acc = vfmv_v_f_f16m8(max_val, vl_max);
+                for (; n >= vl_max; n -= vl_max, p += vl_max) {
+                    auto v0 = vle16_v_f16m8(p, vl_max);
+                    v_max_acc = vfmax_vv_f16m8(v_max_acc, v0, vl_max);
+                }
+                v_scalar_max = vfredmax_vs_f16m8_f16m1(v_scalar_max, v_max_acc,
+                                                       v_scalar_max, vl_max);
             }
-
-            auto v_scalar_max = vfmv_s_f_f16m1(vundefined_f16m1(), max_val, 1);
-            v_scalar_max = vfredmax_vs_f16m8_f16m1(v_scalar_max, v_max_acc,
-                                                   v_scalar_max, vl_max);
+            if (n > 0) {
+                size_t vl = vsetvl_e16m8(n);
+                auto v0 = vle16_v_f16m8(p, vl);
+                v_scalar_max = vfredmax_vs_f16m8_f16m1(v_scalar_max, v0,
+                                                       v_scalar_max, vl);
+            }
             max_val = vfmv_f_s_f16m1_f16(v_scalar_max);
 
             // -----------------------------------------------------------
             // Pass 2: Exp & Global Sum
             // -----------------------------------------------------------
-            auto v_sum_acc = vfmv_v_f_f16m8((__float16_t)0.0f, vl_max);
+            auto v_scalar_sum =
+                vfmv_s_f_f16m1(vundefined_f16m1(), (__float16_t)0.0f, 1);
 
             n = axis_dim;
             p = ptr_in_base;
             __float16_t *pout = ptr_out_base;
 
-            for (size_t vl; n > 0; n -= vl, p += vl, pout += vl) {
-                vl = vsetvl_e16m8(n);
+            if (n >= vl_max) {
+                auto v_sum_acc = vfmv_v_f_f16m8((__float16_t)0.0f, vl_max);
+                for (; n >= vl_max; n -= vl_max, p += vl_max, pout += vl_max) {
+                    auto v0 = vle16_v_f16m8(p, vl_max);
+                    v0 = vfsub_vf_f16m8(v0, max_val, vl_max);
+                    if (beta != (__float16_t)1.0f)
+                        v0 = vfmul_vf_f16m8(v0, beta, vl_max);
+                    v0 = safe_softmax_exp(v0, vl_max);
+                    v_sum_acc = vfadd_vv_f16m8(v_sum_acc, v0, vl_max);
+                    vse16_v_f16m8(pout, v0, vl_max);
+                }
+                v_scalar_sum = vfredusum_vs_f16m8_f16m1(v_scalar_sum, v_sum_acc,
+                                                        v_scalar_sum, vl_max);
+            }
+            if (n > 0) {
+                size_t vl = vsetvl_e16m8(n);
                 auto v0 = vle16_v_f16m8(p, vl);
                 v0 = vfsub_vf_f16m8(v0, max_val, vl);
                 if (beta != (__float16_t)1.0f)
                     v0 = vfmul_vf_f16m8(v0, beta, vl);
                 v0 = safe_softmax_exp(v0, vl);
-                v_sum_acc = vfadd_vv_f16m8(v_sum_acc, v0, vl);
                 vse16_v_f16m8(pout, v0, vl);
+                v_scalar_sum = vfredusum_vs_f16m8_f16m1(v_scalar_sum, v0,
+                                                        v_scalar_sum, vl);
             }
-
-            auto v_scalar_sum =
-                vfmv_s_f_f16m1(vundefined_f16m1(), (__float16_t)0.0f, 1);
-            v_scalar_sum = vfredusum_vs_f16m8_f16m1(v_scalar_sum, v_sum_acc,
-                                                    v_scalar_sum, vl_max);
             auto sum_val = vfmv_f_s_f16m1_f16(v_scalar_sum);
 
             // -----------------------------------------------------------
