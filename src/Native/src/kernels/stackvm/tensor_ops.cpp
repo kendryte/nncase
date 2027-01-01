@@ -1102,6 +1102,7 @@ result<value_t> nncase::kernels::stackvm::split(value_t input, value_t axis,
                                 in_shape.subspan(0, axis_value).end(),
                                 [](auto x) { return x == 1; });
     if (is_contiguous(input_tensor) && in_place) {
+        const auto &buffer = input_tensor->buffer();
         auto size = shapes.size();
         std::vector<value_t> fields(size);
         auto start = 0;
@@ -1109,12 +1110,12 @@ result<value_t> nncase::kernels::stackvm::split(value_t input, value_t axis,
             auto new_shape = shapes[i];
             auto index = dims_t(new_shape.size(), 0);
             index[axis_value] = start;
+            const auto byte_offset =
+                offset(in_strides, index) * get_bytes(input_tensor->dtype());
             fields[i] = tensor(
                 std::in_place, input_tensor->dtype(), new_shape,
                 get_default_strides(new_shape),
-                buffer_slice(input_tensor->buffer().buffer(),
-                             offset(in_strides, index) *
-                                 get_bytes(input_tensor->dtype()),
+                buffer_slice(buffer.buffer(), buffer.start() + byte_offset,
                              get_bytes(input_tensor->dtype(), new_shape)));
             start += sections_value[i];
         }

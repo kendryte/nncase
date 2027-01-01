@@ -111,6 +111,41 @@ TEST_P(SplitTest, Split) {
     [[maybe_unused]] auto result = check_tuple_output(expected, type, output);
 }
 
+TEST(Split, PreservesInputBufferOffset) {
+    float values[] = {10, 20, 30, 40};
+    auto input = hrt::create(dt_float32, {1, 4, 1, 1},
+                             gsl::as_writable_bytes(gsl::make_span(values)),
+                             true, hrt::pool_cpu_only)
+                     .unwrap_or_throw();
+    int64_t channel[] = {1};
+    auto axis = hrt::create(dt_int64, {1},
+                            gsl::as_writable_bytes(gsl::make_span(channel)),
+                            true, hrt::pool_cpu_only)
+                    .unwrap_or_throw();
+    auto split = [&](value_t data, int64_t size) {
+        int64_t sizes[] = {size, size};
+        auto sections = hrt::create(dt_int64, {2},
+                                    gsl::as_writable_bytes(gsl::make_span(sizes)),
+                                    true, hrt::pool_cpu_only)
+                            .unwrap_or_throw();
+        auto result = kernels::stackvm::split(data, axis.impl(), sections.impl())
+                          .unwrap_or_throw();
+        return result.as<tuple>().unwrap_or_throw();
+    };
+
+    auto halves = split(input.impl(), 2);
+    ASSERT_EQ(halves->fields().size(), 2);
+    auto parts = split(halves->fields()[1], 1);
+    ASSERT_EQ(parts->fields().size(), 2);
+    for (size_t i = 0; i < 2; ++i) {
+        runtime_tensor part(parts->fields()[i].as<tensor>().unwrap_or_throw());
+        auto map = hrt::map(part, map_read).unwrap_or_throw();
+        auto data = map.buffer().as_span<float>();
+        ASSERT_EQ(data.size(), 1);
+        EXPECT_EQ(data[0], values[i + 2]);
+    }
+}
+
 int main(int argc, char *argv[]) {
     READY_TEST_CASE_GENERATE()
     FOR_LOOP(lhs_shape, i)
