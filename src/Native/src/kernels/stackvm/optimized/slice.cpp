@@ -14,6 +14,7 @@
  */
 #include "opt_common.h"
 #include "opt_ops.h"
+#include <climits>
 #include <cstring>
 #include <nncase/kernels/kernel_utils.h>
 #include <nncase/runtime/runtime_op_utility.h>
@@ -60,16 +61,25 @@ result<void> slice_contiguous_impl(
     gsl::span<const size_t> in_strides,
     NNCASE_UNUSED gsl::span<const size_t> out_strides, const axes_t &begins,
     const axes_t &ends, NNCASE_UNUSED const axes_t &strides) noexcept {
-    size_t elemsize = sizeof(T);
-    auto *out_ptr = output;
-    auto dims = squeeze_dims(in_shape);
-    dims_t in_index(in_shape.size());
+    // Copy each contiguous run of fully selected trailing dimensions at once.
+    size_t dims = in_shape.size() - 1;
+    while (dims > 0 && begins[dims] == 0 &&
+           static_cast<size_t>(ends[dims]) == in_shape[dims]) {
+        --dims;
+    }
 
+    const auto distance =
+        (static_cast<size_t>(ends[dims]) - begins[dims]) * in_strides[dims];
+    const auto copy_size = distance * sizeof(T);
+    auto *out_ptr = output;
+    dims_t in_index(in_shape.size());
     auto line_copy = [&]() {
-        const auto distance = static_cast<size_t>(ends[dims]) - begins[dims];
-        const auto copy_size = distance * elemsize;
         const auto *in_ptr = input + offset(in_strides, in_index);
-        opt_memcpy(out_ptr, in_ptr, copy_size);
+        // The RVV implementation of opt_memcpy takes an int byte count.
+        if (copy_size > INT_MAX)
+            std::memcpy(out_ptr, in_ptr, copy_size);
+        else
+            opt_memcpy(out_ptr, in_ptr, copy_size);
         out_ptr += distance;
     };
 
@@ -222,6 +232,8 @@ result<void> nncase::kernels::stackvm::optimized::slice(
     auto dims = begins.size();
     dims_t out_shape(dims);
     for (size_t i = 0; i < dims; ++i) {
+        if (strides[i] > 0 && ends[i] <= begins[i])
+            return ok();
         out_shape[i] = static_cast<size_t>(ends[i]) - begins[i];
     }
 

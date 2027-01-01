@@ -135,6 +135,36 @@ TEST_P(SliceTest, Slice) {
     EXPECT_TRUE(result);
 }
 
+TEST(Slice, CopiesCompleteTrailingDimensions) {
+    // Select the last two channels of each batch, keeping both spatial axes.
+    int32_t values[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23};
+    auto input = hrt::create(dt_int32, {2, 3, 2, 2},
+                             gsl::as_writable_bytes(gsl::make_span(values)),
+                             true, hrt::pool_cpu_only)
+                     .unwrap_or_throw();
+    auto index = [](int64_t value) {
+        return hrt::create(dt_int64, {1},
+                           gsl::as_writable_bytes(gsl::make_span(&value, 1)),
+                           true, hrt::pool_cpu_only)
+            .unwrap_or_throw();
+    };
+    auto one = index(1);
+    auto end = index(3);
+    auto output = hrt::create(dt_int32, {2, 2, 2, 2}, hrt::pool_cpu_only)
+                      .unwrap_or_throw();
+    kernels::stackvm::slice(input.impl(), one.impl(), end.impl(), one.impl(),
+                            one.impl(), output.impl())
+        .unwrap_or_throw();
+    auto map = hrt::map(output, map_read).unwrap_or_throw();
+    auto data = map.buffer().as_span<int32_t>();
+    ASSERT_EQ(data.size(), 16);
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(data[i], values[4 + i]);
+        EXPECT_EQ(data[8 + i], values[16 + i]);
+    }
+}
+
 int main(int argc, char *argv[]) {
     READY_TEST_CASE_GENERATE()
     FOR_LOOP(lhs_type, i)
