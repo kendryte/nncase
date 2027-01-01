@@ -124,12 +124,14 @@ TEST(Split, PreservesInputBufferOffset) {
                     .unwrap_or_throw();
     auto split = [&](value_t data, int64_t size) {
         int64_t sizes[] = {size, size};
-        auto sections = hrt::create(dt_int64, {2},
-                                    gsl::as_writable_bytes(gsl::make_span(sizes)),
-                                    true, hrt::pool_cpu_only)
-                            .unwrap_or_throw();
-        auto result = kernels::stackvm::split(data, axis.impl(), sections.impl())
-                          .unwrap_or_throw();
+        auto sections =
+            hrt::create(dt_int64, {2},
+                        gsl::as_writable_bytes(gsl::make_span(sizes)), true,
+                        hrt::pool_cpu_only)
+                .unwrap_or_throw();
+        auto result =
+            kernels::stackvm::split(data, axis.impl(), sections.impl())
+                .unwrap_or_throw();
         return result.as<tuple>().unwrap_or_throw();
     };
 
